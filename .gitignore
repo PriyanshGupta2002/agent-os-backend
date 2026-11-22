@@ -1,0 +1,164 @@
+
+# ==========================================
+# ENVIRONMENT VARIABLES & SECRETS
+# ==========================================
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# API keys, credentials & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# ==========================================
+# PYTHON
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.python-version
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Packaging / build
+build/
+dist/
+*.egg-info/
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# Python tooling
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.pyre/
+.pytype/
+.pyright/
+.ruff_cache/
+.hypothesis/
+.dmypy.json
+
+# ==========================================
+# JUPYTER
+# ==========================================
+.ipynb_checkpoints/
+
+# ==========================================
+# NODE.JS / NEXT.JS
+# ==========================================
+node_modules/
+.next/
+out/
+.turbo/
+.vercel/
+.next-cache/
+
+# Package manager logs
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# TypeScript
+*.tsbuildinfo
+
+# ==========================================
+# IDEs & EDITORS
+# ==========================================
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ==========================================
+# OS FILES
+# ==========================================
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ==========================================
+# LOGS & TEMPORARY FILES
+# ==========================================
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+
+# ==========================================
+# RAG / ML GENERATED ARTIFACTS
+# ==========================================
+chroma_db/
+vector_store/
+embeddings_cache/
+model_cache/
+models/
+*.faiss
+*.index
+
+# ==========================================
+# UPLOADS & GENERATED DOCUMENTS
+# ==========================================
+uploads/
+generated/
+
+# ==========================================
+# CELERY
+# ==========================================
+celerybeat-schedule
+celerybeat.pid
+
+# ==========================================
+# DATABASE FILES
+# ==========================================
+*.sqlite
+*.sqlite3
+*.db
+
+# Local database storage
+postgres-data/
+redis-data/
+docker-data/
+
+# ==========================================
+# LANGGRAPH / AGENT RUNTIME
+# ==========================================
+.langgraph_api/
+*.checkpoint
+*.checkpoint.db
+
+# ==========================================
+# COVERAGE / TEST REPORTS
+# ==========================================
+coverage.xml
+junit.xml
+test-results/
+
+# ==========================================
+# DEPLOYMENT / LOCAL CONFIG
+# ==========================================
+.vercel/
+.netlify/
+.serverless/
+
+# ==========================================
+# MISCELLANEOUS
+# ==========================================
+*.bak
+*.orig
+*.old

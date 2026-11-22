@@ -1,0 +1,84 @@
+from fastapi import FastAPI
+from modules.chat.router import router as chat_router
+from modules.authentication.router import router as auth_router
+from modules.conversations.router import router as conversations_router
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+from core.config import settings
+from agents.supervisor import create_agent
+
+from redis.asyncio import from_url
+
+from modules.agent_protocol.redis_broker import RedisEventBroker
+from modules.agent_protocol.services import AgentProtocolService
+from modules.runs.manager import RunManager
+
+from modules.agent_protocol.router import router as agent_protocol_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not settings.redis_url:
+        raise RuntimeError("REDIS_URL is not configured")
+
+    async with AsyncPostgresSaver.from_conn_string(
+        settings.langgraph_database_url
+    ) as checkpointer:
+
+        await checkpointer.setup()
+
+        app.state.agent = create_agent(checkpointer)
+
+        redis_client = from_url(
+            settings.redis_url,
+            decode_responses=True,
+        )
+
+        try:
+            app.state.redis = redis_client
+
+            app.state.event_broker = RedisEventBroker(redis_client)
+
+            app.state.run_manager = RunManager()
+
+            app.state.agent_protocol_service = AgentProtocolService(
+                app.state.agent,
+                app.state.run_manager,
+                app.state.event_broker,
+            )
+
+            yield
+
+        finally:
+            await redis_client.aclose()
+
+
+app = FastAPI(
+    title="AgentOS API",
+    description="Agentic AI application backend",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+
+app.include_router(chat_router, prefix="/api/v1")
+app.include_router(auth_router, prefix="/api/v1")
+
+
+app.include_router(
+    conversations_router,
+    prefix="/api/v1",
+)
+app.include_router(agent_protocol_router, prefix="/api/v1")
+
+
+@app.get("/api/health")
+async def health_check():
+    return {
+        "status": "healthy",
+        "service": "AgentOS API",
+    }

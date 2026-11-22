@@ -1,0 +1,132 @@
+from uuid import uuid4
+
+from redis.asyncio import Redis
+
+from modules.agent_protocol.schemas import ProtocolEvent
+from collections.abc import AsyncIterator
+
+PUBLISH_EVENT_SCRIPT = """
+local sequence = redis.call('INCR', KEYS[2])
+
+local serialized_event = string.gsub(
+    ARGV[1],
+    '"seq":0',
+    '"seq":' .. tostring(sequence),
+    1
+)
+
+redis.call(
+    'XADD',
+    KEYS[1],
+    tostring(sequence) .. '-0',
+    'event',
+    serialized_event
+)
+
+return serialized_event
+"""
+
+
+class ReplayGapError(Exception):
+    def __init__(self, requested_since: int, earliest_available: int):
+        self.requested_since = requested_since
+        self.earliest_available = earliest_available
+
+        super().__init__(
+            f"Replay gap detected. Requested after sequence "
+            f"{requested_since}, but earliest available sequence "
+            f"is {earliest_available}."
+        )
+
+
+class RedisEventBroker:
+
+    def __init__(self, redis: Redis):
+        self.redis = redis
+        self.publish_script = redis.register_script(PUBLISH_EVENT_SCRIPT)
+
+    def _get_keys(self, thread_id: str, run_id: str):
+        stream_key = f"agentos:thread:{{{thread_id}}}:run:{run_id}:events"
+        sequence_key = f"agentos:thread:{{{thread_id}}}:run:{run_id}:sequence"
+
+        return stream_key, sequence_key
+
+    async def publish(
+        self, thread_id: str, event: ProtocolEvent, run_id: str
+    ) -> ProtocolEvent:
+
+        stream_key, sequence_key = self._get_keys(thread_id, run_id)
+
+        event = event.model_copy(
+            update={
+                "event_id": str(uuid4()),
+                "seq": 0,
+            }
+        )
+
+        payload = event.model_dump_json(
+            by_alias=True,
+            exclude_none=True,
+        )
+
+        result = await self.publish_script(
+            keys=[stream_key, sequence_key],
+            args=[payload],
+        )
+
+        return ProtocolEvent.model_validate_json(result)
+
+    async def subscribe(
+        self,
+        thread_id: str,
+        run_id: str,
+        since: int = 0,
+    ) -> AsyncIterator[ProtocolEvent]:
+
+        stream_key, _ = self._get_keys(thread_id, run_id)
+
+        last_id = f"{since}-0"
+        first_entry = await self.redis.xrange(
+            stream_key,
+            min="-",
+            max="+",
+            count=1,
+        )
+
+        if first_entry:
+            earliest_id = first_entry[0][0]
+            earliest_sequence = int(earliest_id.split("-")[0])
+
+            if earliest_sequence > since + 1:
+                raise ReplayGapError(
+                    requested_since=since,
+                    earliest_available=earliest_sequence,
+                )
+
+        while True:
+            entries = await self.redis.xread(
+                streams={stream_key: last_id},
+                count=100,
+                block=1000,
+            )
+
+            for _, messages in entries:
+                for message_id, fields in messages:
+                    event_data = fields["event"]
+
+                    event = ProtocolEvent.model_validate_json(event_data)
+
+                    expected_sequence = int(last_id.split("-")[0]) + 1
+
+                    if event.seq is None:
+                        raise ValueError("Redis event is missing its sequence number")
+
+                    if event.seq != expected_sequence:
+                        raise ReplayGapError(
+                            requested_since=expected_sequence - 1,
+                            earliest_available=event.seq,
+                        )
+
+                    last_id = message_id
+
+                    yield event

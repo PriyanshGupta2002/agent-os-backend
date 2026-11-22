@@ -1,0 +1,270 @@
+from uuid import uuid4
+from unittest.mock import Mock
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from fastapi import FastAPI
+
+from modules.agent_protocol.router import router
+from modules.authentication.dependencies import get_current_user
+from modules.conversations.services import ConversationNotFoundError, get_conversation
+from modules.runs.manager import Run, RunStatus
+from modules.agent_protocol.schemas import ProtocolEvent
+from modules.agent_protocol.redis_broker import ReplayGapError
+
+
+@pytest.fixture
+def test_app(monkeypatch):
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+
+    user = Mock()
+    user.id = uuid4()
+
+    async def mock_current_user():
+        return user
+
+    app.dependency_overrides[get_current_user] = mock_current_user
+
+    return app, user
+
+
+@pytest.fixture
+async def client(test_app):
+    app, _ = test_app
+
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as test_client:
+        yield test_client
+
+
+@pytest.mark.asyncio
+async def test_start_run_success(client, test_app, monkeypatch):
+    app, user = test_app
+
+    thread_id = uuid4()
+    run_id = uuid4()
+
+    async def mock_get_conversation(db, user_id, conversation_id):
+        assert user_id == user.id
+        assert conversation_id == thread_id
+        return Mock(id=thread_id, user_id=user_id)
+
+    mock_service = Mock()
+    mock_service.start_run.return_value = run_id
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        mock_get_conversation,
+    )
+
+    app.state.agent_protocol_service = mock_service
+
+    response = await client.post(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs",
+        json={
+            "id": 1,
+            "method": "run.start",
+            "params": {
+                "assistantId": "agentos-supervisor",
+                "input": {"messages": [{"role": "user", "content": "Hello AgentOS"}]},
+            },
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["type"] == "success"
+    assert response.json()["id"] == 1
+    assert response.json()["result"]["runId"] == str(run_id)
+
+    mock_service.start_run.assert_called_once_with(
+        thread_id=str(thread_id),
+        input_data={"messages": [{"role": "user", "content": "Hello AgentOS"}]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_run_conversation_not_found(client, test_app, monkeypatch):
+    app, _ = test_app
+    thread_id = uuid4()
+
+    async def mock_get_conversation(db, user_id, conversation_id):
+        raise ConversationNotFoundError("Conversation not found")
+
+    mock_service = Mock()
+    app.state.agent_protocol_service = mock_service
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        mock_get_conversation,
+    )
+
+    response = await client.post(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs",
+        json={
+            "id": 1,
+            "method": "run.start",
+            "params": {
+                "assistantId": "agentos-supervisor",
+                "input": {"messages": [{"role": "user", "content": "Hello"}]},
+            },
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Conversation not found"
+
+    mock_service.start_run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stream_run_events_success(client, test_app, monkeypatch):
+    app, user = test_app
+
+    thread_id = uuid4()
+    run_id = uuid4()
+
+    async def mock_get_conversation(db, user_id, conversation_id):
+        return Mock(id=thread_id, user_id=user_id)
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        mock_get_conversation,
+    )
+
+    mock_run = Mock()
+    mock_run.thread_id = str(thread_id)
+
+    mock_run_manager = Mock()
+    mock_run_manager.get_run.return_value = mock_run
+
+    app.state.run_manager = mock_run_manager
+
+    events = [
+        ProtocolEvent(
+            type="event",
+            seq=1,
+            eventId=str(uuid4()),
+            method="lifecycle",
+            params={
+                "namespace": [],
+                "timestamp": 123456789,
+                "data": {
+                    "event": "started",
+                    "graphName": "agentos-supervisor",
+                },
+            },
+        ),
+        ProtocolEvent(
+            type="event",
+            seq=2,
+            eventId=str(uuid4()),
+            method="lifecycle",
+            params={
+                "namespace": [],
+                "timestamp": 123456790,
+                "data": {
+                    "event": "completed",
+                    "graphName": "agentos-supervisor",
+                },
+            },
+        ),
+    ]
+
+    class FakeEventBroker:
+        async def subscribe(self, thread_id, run_id, since=0):
+            for event in events:
+                yield event
+
+    app.state.event_broker = FakeEventBroker()
+
+    response = await client.get(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/events"
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+    assert "id: 1" in response.text
+    assert "id: 2" in response.text
+    assert '"event":"started"' in response.text
+    assert '"event":"completed"' in response.text
+
+    mock_run_manager.get_run.assert_called_once_with(run_id)
+
+
+@pytest.mark.asyncio
+async def test_stream_run_events_wrong_thread(client, test_app, monkeypatch):
+    app, _ = test_app
+
+    thread_id = uuid4()
+    run_id = uuid4()
+
+    async def mock_get_conversation(db, user_id, conversation_id):
+        return Mock(id=thread_id, user_id=user_id)
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        mock_get_conversation,
+    )
+
+    # This run belongs to a different thread.
+    mock_run = Mock()
+    mock_run.thread_id = str(uuid4())
+
+    mock_run_manager = Mock()
+    mock_run_manager.get_run.return_value = mock_run
+
+    app.state.run_manager = mock_run_manager
+
+    response = await client.get(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/events"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Run not found"
+
+    mock_run_manager.get_run.assert_called_once_with(run_id)
+
+
+@pytest.mark.asyncio
+async def test_stream_run_events_replay_gap(client, test_app, monkeypatch):
+    app, _ = test_app
+
+    thread_id = uuid4()
+    run_id = uuid4()
+
+    async def mock_get_conversation(db, user_id, conversation_id):
+        return Mock(id=thread_id, user_id=user_id)
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        mock_get_conversation,
+    )
+
+    mock_run = Mock()
+    mock_run.thread_id = str(thread_id)
+
+    mock_run_manager = Mock()
+    mock_run_manager.get_run.return_value = mock_run
+
+    app.state.run_manager = mock_run_manager
+
+    class FakeEventBroker:
+        async def subscribe(self, thread_id, run_id, since=0):
+            raise ReplayGapError(
+                requested_since=since,
+                earliest_available=10,
+            )
+            yield
+
+    app.state.event_broker = FakeEventBroker()
+
+    response = await client.get(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/events?since=5"
+    )
+
+    assert response.status_code == 200
+    assert "event: error" in response.text
+    assert "Replay gap detected" in response.text
