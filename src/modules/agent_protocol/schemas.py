@@ -66,3 +66,8 @@ class ProtocolEvent(BaseModel):
     params: EventParams
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+class CancelRunResponse(BaseModel):
+    status: Literal["success"] = "success"
+    message: str = "Cancellation requested"

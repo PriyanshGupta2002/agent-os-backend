@@ -23,6 +23,7 @@ from modules.agent_protocol.schemas import (
     CommandRequest,
     CommandSuccessResponse,
     RunStartResult,
+    CancelRunResponse,
 )
 from modules.agent_protocol.redis_broker import ReplayGapError
 
@@ -65,7 +66,7 @@ async def start_run(
     )
 
     try:
-        run_id = request.app.state.agent_protocol_service.start_run(
+        run_id = await request.app.state.agent_protocol_service.start_run(
             thread_id=str(thread_id),
             input_data=payload.params.input,
         )
@@ -98,9 +99,9 @@ async def stream_run_events(
         thread_id,
     )
 
-    run = request.app.state.run_manager.get_run(run_id)
+    run = await request.app.state.run_manager.get_run(run_id)
 
-    if run is None or run.thread_id != str(thread_id):
+    if run is None or run.thread_id != (thread_id):
         raise HTTPException(
             status_code=404,
             detail="Run not found",
@@ -150,3 +151,39 @@ async def stream_run_events(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post(
+    "/threads/{thread_id}/runs/{run_id}/cancel",
+    response_model=CancelRunResponse,
+)
+async def cancel_run(
+    thread_id: UUID,
+    run_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await verify_conversation_access(
+        db,
+        current_user.id,
+        thread_id,
+    )
+
+    try:
+        await request.app.state.agent_protocol_service.cancel_run(
+            thread_id=str(thread_id),
+            run_id=run_id,
+        )
+    except ValueError as exc:
+        status_code = (
+            status.HTTP_404_NOT_FOUND
+            if str(exc) == "Run not found"
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(
+            status_code=status_code,
+            detail=str(exc),
+        ) from exc
+
+    return CancelRunResponse()

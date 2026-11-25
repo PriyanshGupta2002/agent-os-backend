@@ -31,7 +31,7 @@ class AgentProtocolService:
         self.run_manager = run_manager
         self.event_broker = event_broker
 
-    def start_run(
+    async def start_run(
         self,
         thread_id: str,
         input_data: dict[str, Any],
@@ -46,14 +46,20 @@ class AgentProtocolService:
         if not isinstance(message, str) or not message.strip():
             raise ValueError("Message content must be a non-empty string")
 
-        run = self.run_manager.create_run(thread_id)
+        thread_uuid = UUID(thread_id)
 
-        self.run_manager.execute_run(
-            run.run_id,
-            lambda: self._execute(run.run_id, thread_id, message),
+        run = await self.run_manager.create_run(thread_uuid)
+
+        await self.run_manager.execute_run(
+            run.id,
+            lambda: self._execute(
+                run.id,
+                thread_id,
+                message,
+            ),
         )
 
-        return run.run_id
+        return run.id
 
     async def _execute(
         self,
@@ -160,3 +166,11 @@ class AgentProtocolService:
                 str(run_id),
             )
             raise
+
+    async def cancel_run(self, thread_id: str, run_id: UUID):
+        run = await self.run_manager.get_run(run_id)
+
+        if run is None or str(run.thread_id) != thread_id:
+            raise ValueError("Run not found")
+
+        await self.run_manager.cancel_run(run_id)

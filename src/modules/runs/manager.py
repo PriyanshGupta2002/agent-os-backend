@@ -1,8 +1,11 @@
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from enum import StrEnum
-from uuid import UUID, uuid4
+from uuid import UUID
 import asyncio
+from sqlalchemy import select, update, func
+from sqlalchemy.exc import IntegrityError
+
+from db.session import AsyncSessionLocal
+from modules.runs.models import Run
 
 
 class RunStatus(StrEnum):
@@ -13,148 +16,215 @@ class RunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
-@dataclass
-class Run:
-    thread_id: str
-    run_id: UUID = field(default_factory=uuid4)
-
-    status: RunStatus = RunStatus.PENDING
-
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-
-    started_at: datetime | None = None
-    finished_at: datetime | None = None
-
-    task: asyncio.Task | None = field(
-        default=None,
-        repr=False,
-        compare=False,
-    )
-
-    error: str | None = None
-
-
 class RunManager:
 
     def __init__(self):
-        self._runs: dict[UUID, Run] = {}
-        self._active_runs: dict[str, UUID] = {}
+        self._tasks: dict[UUID, asyncio.Task] = {}
 
-    def create_run(self, thread_id: str) -> Run:
+    async def create_run(self, thread_id: UUID) -> Run:
+        async with AsyncSessionLocal() as db:
+            active_run = await db.execute(
+                select(Run).where(
+                    Run.thread_id == thread_id,
+                    Run.status.in_(
+                        [
+                            RunStatus.PENDING.value,
+                            RunStatus.RUNNING.value,
+                        ]
+                    ),
+                )
+            )
 
-        if thread_id in self._active_runs:
-            raise ValueError(f"Thread {thread_id} already has an active run")
+            if active_run.scalar_one_or_none():
+                raise ValueError(f"Thread {thread_id} already has an active run")
 
-        run = Run(thread_id=thread_id)
+            run = Run(
+                thread_id=thread_id,
+                status=RunStatus.PENDING.value,
+            )
 
-        self._runs[run.run_id] = run
-        self._active_runs[thread_id] = run.run_id
+            db.add(run)
 
-        return run
+            try:
+                await db.commit()
+                await db.refresh(run)
 
-    def get_run(self, run_id: UUID) -> Run | None:
-        return self._runs.get(run_id)
+            except IntegrityError as exc:
+                await db.rollback()
+                raise ValueError(
+                    f"Thread {thread_id} already has an active run"
+                ) from exc
 
-    def get_active_run(self, thread_id: str) -> Run | None:
+            return run
 
-        run_id = self._active_runs.get(thread_id)
+    async def get_run(self, run_id: UUID) -> Run | None:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(select(Run).where(Run.id == run_id))
+            return result.scalar_one_or_none()
 
-        if run_id is None:
-            return None
+    async def get_active_run(self, thread_id: UUID) -> Run | None:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                select(Run).where(
+                    Run.thread_id == thread_id,
+                    Run.status.in_(
+                        [
+                            RunStatus.PENDING.value,
+                            RunStatus.RUNNING.value,
+                        ]
+                    ),
+                )
+            )
+            return result.scalar_one_or_none()
 
-        return self._runs.get(run_id)
+    async def start_run(self, run_id: UUID) -> Run:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == RunStatus.PENDING.value,
+                )
+                .values(
+                    status=RunStatus.RUNNING.value,
+                    started_at=func.now(),
+                )
+                .returning(Run.id)
+            )
 
-    def start_run(self, run_id: UUID) -> Run:
-        run = self.get_run(run_id)
+            updated_run_id = result.scalar_one_or_none()
 
-        if run is None:
-            raise ValueError("Run not found")
+            if updated_run_id is None:
+                raise ValueError("Run not found or is not in pending state")
 
-        if run.status != RunStatus.PENDING:
-            raise ValueError("Only pending runs can be started")
+            await db.commit()
 
-        run.status = RunStatus.RUNNING
-        run.started_at = datetime.now(timezone.utc)
+            run_result = await db.execute(select(Run).where(Run.id == run_id))
 
-        return run
+            return run_result.scalar_one()
 
-    def complete_run(self, run_id: UUID) -> Run:
-        run = self.get_run(run_id)
+    async def complete_run(self, run_id: UUID) -> Run:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == RunStatus.RUNNING.value,
+                )
+                .values(
+                    status=RunStatus.COMPLETED.value,
+                    finished_at=func.now(),
+                )
+                .returning(Run.id)
+            )
 
-        if run is None:
-            raise ValueError("Run not found")
+            updated_run_id = result.scalar_one_or_none()
 
-        if run.status != RunStatus.RUNNING:
-            raise ValueError("Only running runs can be completed")
+            if updated_run_id is None:
+                raise ValueError("Run not found or is not running")
 
-        run.status = RunStatus.COMPLETED
-        run.finished_at = datetime.now(timezone.utc)
+            await db.commit()
 
-        self._active_runs.pop(run.thread_id, None)
+            run_result = await db.execute(select(Run).where(Run.id == run_id))
 
-        return run
+            return run_result.scalar_one()
 
-    def fail_run(self, run_id: UUID, error: str) -> Run:
-        run = self.get_run(run_id)
+    async def fail_run(self, run_id: UUID, error: str) -> Run:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == RunStatus.RUNNING.value,
+                )
+                .values(
+                    status=RunStatus.FAILED.value,
+                    error=error,
+                    finished_at=func.now(),
+                )
+                .returning(Run.id)
+            )
 
-        if run is None:
-            raise ValueError("Run not found")
+            updated_run_id = result.scalar_one_or_none()
 
-        if run.status != RunStatus.RUNNING:
-            raise ValueError("Only running runs can fail")
+            if updated_run_id is None:
+                raise ValueError("Run not found or is not running")
 
-        run.status = RunStatus.FAILED
-        run.error = error
-        run.finished_at = datetime.now(timezone.utc)
+            await db.commit()
 
-        self._active_runs.pop(run.thread_id, None)
+            run_result = await db.execute(select(Run).where(Run.id == run_id))
 
-        return run
+            return run_result.scalar_one()
 
-    def execute_run(
+    async def execute_run(
         self,
         run_id: UUID,
         execution,
     ) -> asyncio.Task:
 
-        run = self.get_run(run_id)
-
-        if run is None:
-            raise ValueError("Run not found")
-
-        self.start_run(run_id)
+        await self.start_run(run_id)
 
         async def runner():
             try:
                 await execution()
-                self.complete_run(run_id)
+                await self.complete_run(run_id)
 
             except asyncio.CancelledError:
-                run.status = RunStatus.CANCELLED
-                run.finished_at = datetime.now(timezone.utc)
-                self._active_runs.pop(run.thread_id, None)
+                await self.mark_cancelled(run_id)
                 raise
 
             except Exception as exc:
-                self.fail_run(run_id, str(exc))
+                await self.fail_run(run_id, str(exc))
+
+            finally:
+                self._tasks.pop(run_id, None)
 
         task = asyncio.create_task(runner())
 
-        run.task = task
+        self._tasks[run_id] = task
 
         return task
 
-    def cancel_run(self, run_id: UUID) -> Run:
-        run = self.get_run(run_id)
+    async def cancel_run(self, run_id: UUID) -> Run:
+        run = await self.get_run(run_id)
 
         if run is None:
             raise ValueError("Run not found")
 
-        if run.status != RunStatus.RUNNING:
+        if run.status != RunStatus.RUNNING.value:
             raise ValueError("Only running runs can be cancelled")
 
-        if run.task is None:
+        task = self._tasks.get(run_id)
+
+        if task is None:
             raise ValueError("Run has no active task")
 
-        run.task.cancel()
+        task.cancel()
+
         return run
+
+    async def mark_cancelled(self, run_id: UUID) -> Run:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == RunStatus.RUNNING.value,
+                )
+                .values(
+                    status=RunStatus.CANCELLED.value,
+                    finished_at=func.now(),
+                )
+                .returning(Run.id)
+            )
+
+            updated_run_id = result.scalar_one_or_none()
+
+            if updated_run_id is None:
+                raise ValueError("Run not found or is not running")
+
+            await db.commit()
+
+            run_result = await db.execute(select(Run).where(Run.id == run_id))
+
+            return run_result.scalar_one()

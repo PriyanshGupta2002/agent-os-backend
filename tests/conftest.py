@@ -54,3 +54,11 @@ def test_session_factory(db_session):
         expire_on_commit=False,
         join_transaction_mode="create_savepoint",
     )
+
+
+@pytest.fixture
+def mock_run_manager_db(monkeypatch, test_session_factory):
+    monkeypatch.setattr(
+        "modules.runs.manager.AsyncSessionLocal",
+        test_session_factory,
+    )

@@ -1,30 +1,101 @@
 import asyncio
-from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
+from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 
+from db.session import AsyncSessionLocal
 from modules.agent_protocol.services import AgentProtocolService
+from modules.authentication.models import User
+from modules.conversations.models import Conversation
 from modules.runs.manager import RunManager, RunStatus
 
 
-class FakeAsyncSession:
-    async def __aenter__(self):
-        return self
+@pytest_asyncio.fixture
+async def conversation_id():
+    """Create a real conversation because Run.thread_id has a foreign key."""
+    user_id = None
+    conversation_uuid = None
 
-    async def __aexit__(self, exc_type, exc_value, traceback):
-        return False
+    async with AsyncSessionLocal() as db:
+        user = User(
+            email=f"agent-protocol-{uuid4()}@example.com",
+            hashed_password="test-password-hash",
+        )
+        db.add(user)
+        await db.flush()
+
+        conversation = Conversation(
+            user_id=user.id,
+            title="Agent Protocol Test",
+        )
+        db.add(conversation)
+        await db.commit()
+        await db.refresh(conversation)
+
+        user_id = user.id
+        conversation_uuid = conversation.id
+
+    yield conversation_uuid
+
+    # Remove test data. Conversation deletion cascades to its runs.
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+        if user is not None:
+            await db.delete(user)
+            await db.commit()
+
+
+@pytest_asyncio.fixture
+async def second_conversation_id():
+    """Create a second conversation for cross-thread ownership tests."""
+    user_id = None
+    conversation_uuid = None
+
+    async with AsyncSessionLocal() as db:
+        user = User(
+            email=f"agent-protocol-{uuid4()}@example.com",
+            hashed_password="test-password-hash",
+        )
+        db.add(user)
+        await db.flush()
+
+        conversation = Conversation(
+            user_id=user.id,
+            title="Second Agent Protocol Test",
+        )
+        db.add(conversation)
+        await db.commit()
+        await db.refresh(conversation)
+
+        user_id = user.id
+        conversation_uuid = conversation.id
+
+    yield conversation_uuid
+
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+        if user is not None:
+            await db.delete(user)
+            await db.commit()
 
 
 @pytest.fixture
 def mock_message_persistence(monkeypatch):
     save_mock = AsyncMock()
 
+    class FakeAsyncSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            return False
+
     monkeypatch.setattr(
         "modules.agent_protocol.services.AsyncSessionLocal",
         FakeAsyncSession,
     )
-
     monkeypatch.setattr(
         "modules.agent_protocol.services.save_message",
         save_mock,
@@ -48,8 +119,7 @@ def assert_user_message_saved(save_mock, thread_id, content):
     save_mock.assert_awaited_once()
 
     saved_message = save_mock.call_args.kwargs
-
-    assert saved_message["conversation_id"] == UUID(thread_id)
+    assert saved_message["conversation_id"] == UUID(str(thread_id))
     assert saved_message["role"] == "user"
     assert saved_message["content"] == content
 
@@ -65,14 +135,8 @@ async def test_execute_publishes_protocol_events(
             "agent": "researcher",
             "status": "started",
         }
-        yield {
-            "type": "token",
-            "content": "Hello ",
-        }
-        yield {
-            "type": "token",
-            "content": "AgentOS",
-        }
+        yield {"type": "token", "content": "Hello "}
+        yield {"type": "token", "content": "AgentOS"}
         yield {"type": "done"}
 
     monkeypatch.setattr(
@@ -81,7 +145,6 @@ async def test_execute_publishes_protocol_events(
     )
 
     broker = FakeEventBroker()
-
     service = AgentProtocolService(
         agent=object(),
         run_manager=object(),
@@ -101,7 +164,6 @@ async def test_execute_publishes_protocol_events(
     assert mock_message_persistence.await_count == 2
 
     saved_calls = mock_message_persistence.await_args_list
-
     user_message = saved_calls[0].kwargs
     assistant_message = saved_calls[1].kwargs
 
@@ -115,9 +177,7 @@ async def test_execute_publishes_protocol_events(
 
     # Verify protocol events.
     events = broker.events
-
     assert len(events) == 8
-
     assert events[0].params.data["event"] == "message-start"
     assert events[1].params.data["event"] == "content-block-start"
     assert events[2].method == "lifecycle"
@@ -142,7 +202,7 @@ async def test_execute_publishes_failure_event(
 ):
     async def failing_stream_chat(agent, message, thread_id):
         raise RuntimeError("Agent execution failed")
-        yield
+        yield  # Makes this an async generator.
 
     monkeypatch.setattr(
         "modules.agent_protocol.services.stream_chat",
@@ -150,7 +210,6 @@ async def test_execute_publishes_failure_event(
     )
 
     broker = FakeEventBroker()
-
     service = AgentProtocolService(
         agent=object(),
         run_manager=object(),
@@ -175,7 +234,6 @@ async def test_execute_publishes_failure_event(
     )
 
     last_event = broker.events[-1]
-
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
     assert last_event.params.data["error"] == "Agent execution failed"
@@ -189,6 +247,7 @@ async def test_execute_publishes_failure_event(
 async def test_cancel_run_publishes_interrupted_event(
     monkeypatch,
     mock_message_persistence,
+    conversation_id,
 ):
     manager = RunManager()
     broker = FakeEventBroker()
@@ -200,7 +259,6 @@ async def test_cancel_run_publishes_interrupted_event(
             "agent": "researcher",
             "status": "started",
         }
-
         started.set()
         await asyncio.sleep(10)
 
@@ -215,9 +273,9 @@ async def test_cancel_run_publishes_interrupted_event(
         event_broker=broker,
     )
 
-    thread_id = str(uuid4())
+    thread_id = str(conversation_id)
 
-    run_id = service.start_run(
+    run_id = await service.start_run(
         thread_id=thread_id,
         input_data={
             "messages": [
@@ -229,19 +287,19 @@ async def test_cancel_run_publishes_interrupted_event(
         },
     )
 
-    run = manager.get_run(run_id)
+    # Wait until agent execution starts before cancelling.
+    await asyncio.wait_for(started.wait(), timeout=5)
 
-    # Wait until agent execution starts.
-    await started.wait()
-
-    # Cancel the run.
-    manager.cancel_run(run_id)
+    task = manager._tasks[run_id]
+    await manager.cancel_run(run_id)
 
     with pytest.raises(asyncio.CancelledError):
-        await run.task
+        await task
 
-    # Verify run status.
-    assert run.status == RunStatus.CANCELLED
+    run = await manager.get_run(run_id)
+    assert run is not None
+    assert run.status == RunStatus.CANCELLED.value
+    assert run.finished_at is not None
 
     # Only the user message should be saved.
     assert_user_message_saved(
@@ -252,11 +310,9 @@ async def test_cancel_run_publishes_interrupted_event(
 
     # Verify interrupted lifecycle event.
     last_event = broker.events[-1]
-
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "interrupted"
-    assert manager.get_active_run(thread_id) is None
-    assert run.finished_at is not None
+    assert await manager.get_active_run(conversation_id) is None
 
     # Verify all events belong to the correct run.
     assert all(
@@ -270,10 +326,7 @@ async def test_execute_fails_when_assistant_message_persistence_fails(
     mock_message_persistence,
 ):
     async def fake_stream_chat(agent, message, thread_id):
-        yield {
-            "type": "token",
-            "content": "Hello AgentOS",
-        }
+        yield {"type": "token", "content": "Hello AgentOS"}
         yield {"type": "done"}
 
     monkeypatch.setattr(
@@ -281,15 +334,13 @@ async def test_execute_fails_when_assistant_message_persistence_fails(
         fake_stream_chat,
     )
 
-    # First call saves the user message.
-    # Second call fails while saving the assistant message.
+    # First call saves the user message. Second call fails for the assistant.
     mock_message_persistence.side_effect = [
         None,
         RuntimeError("Assistant message persistence failed"),
     ]
 
     broker = FakeEventBroker()
-
     service = AgentProtocolService(
         agent=object(),
         run_manager=object(),
@@ -309,27 +360,21 @@ async def test_execute_fails_when_assistant_message_persistence_fails(
             message="Say hello",
         )
 
-    # Both persistence attempts must have happened.
     assert mock_message_persistence.await_count == 2
 
     saved_calls = mock_message_persistence.await_args_list
-
     assert saved_calls[0].kwargs["role"] == "user"
     assert saved_calls[0].kwargs["content"] == "Say hello"
-
     assert saved_calls[1].kwargs["role"] == "assistant"
     assert saved_calls[1].kwargs["content"] == "Hello AgentOS"
 
-    # Run must fail, not complete.
     lifecycle_events = [
         event.params.data["event"]
         for event in broker.events
         if event.method == "lifecycle"
     ]
-
     assert "failed" in lifecycle_events
     assert "completed" not in lifecycle_events
-
     assert lifecycle_events[-1] == "failed"
 
 
@@ -342,11 +387,9 @@ async def test_execute_publishes_failure_when_user_message_persistence_fails(
     )
 
     broker = FakeEventBroker()
-    run_manager = RunManager()
-
     service = AgentProtocolService(
         agent=None,
-        run_manager=run_manager,
+        run_manager=RunManager(),
         event_broker=broker,
     )
 
@@ -363,7 +406,6 @@ async def test_execute_publishes_failure_when_user_message_persistence_fails(
     assert mock_message_persistence.await_count == 1
 
     last_event = broker.events[-1]
-
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
     assert last_event.params.data["error"] == "User message persistence failed"
@@ -372,10 +414,10 @@ async def test_execute_publishes_failure_when_user_message_persistence_fails(
 @pytest.mark.asyncio
 async def test_cancel_run_during_user_message_persistence(
     mock_message_persistence,
+    conversation_id,
 ):
     manager = RunManager()
     broker = FakeEventBroker()
-
     persistence_started = asyncio.Event()
 
     async def slow_save_message(**kwargs):
@@ -390,9 +432,9 @@ async def test_cancel_run_during_user_message_persistence(
         event_broker=broker,
     )
 
-    thread_id = str(uuid4())
+    thread_id = str(conversation_id)
 
-    run_id = service.start_run(
+    run_id = await service.start_run(
         thread_id=thread_id,
         input_data={
             "messages": [
@@ -404,22 +446,21 @@ async def test_cancel_run_during_user_message_persistence(
         },
     )
 
-    run = manager.get_run(run_id)
+    await asyncio.wait_for(persistence_started.wait(), timeout=5)
 
-    await persistence_started.wait()
-
-    manager.cancel_run(run_id)
+    task = manager._tasks[run_id]
+    await manager.cancel_run(run_id)
 
     with pytest.raises(asyncio.CancelledError):
-        await run.task
+        await task
 
-    assert run.status == RunStatus.CANCELLED
+    run = await manager.get_run(run_id)
+    assert run is not None
+    assert run.status == RunStatus.CANCELLED.value
 
     last_event = broker.events[-1]
-
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "interrupted"
-
     assert broker.published_run_ids[-1] == str(run_id)
 
 
@@ -427,6 +468,7 @@ async def test_cancel_run_during_user_message_persistence(
 async def test_agent_protocol_run_completes_successfully(
     monkeypatch,
     mock_message_persistence,
+    conversation_id,
 ):
     manager = RunManager()
     broker = FakeEventBroker()
@@ -446,9 +488,9 @@ async def test_agent_protocol_run_completes_successfully(
         event_broker=broker,
     )
 
-    thread_id = str(uuid4())
+    thread_id = str(conversation_id)
 
-    run_id = service.start_run(
+    run_id = await service.start_run(
         thread_id=thread_id,
         input_data={
             "messages": [
@@ -460,18 +502,18 @@ async def test_agent_protocol_run_completes_successfully(
         },
     )
 
-    run = manager.get_run(run_id)
+    task = manager._tasks[run_id]
+    await task
 
-    await run.task
-
-    assert run.status == RunStatus.COMPLETED
+    run = await manager.get_run(run_id)
+    assert run is not None
+    assert run.status == RunStatus.COMPLETED.value
     assert run.finished_at is not None
     assert run.error is None
 
-    assert manager.get_active_run(thread_id) is None
+    assert await manager.get_active_run(conversation_id) is None
 
     last_event = broker.events[-1]
-
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "completed"
 
@@ -484,13 +526,14 @@ async def test_agent_protocol_run_completes_successfully(
 async def test_agent_protocol_run_fails_on_agent_exception(
     monkeypatch,
     mock_message_persistence,
+    conversation_id,
 ):
     manager = RunManager()
     broker = FakeEventBroker()
 
     async def failing_stream_chat(agent, message, thread_id):
         raise RuntimeError("Agent execution failed")
-        yield  # Makes this an async generator
+        yield  # Makes this an async generator.
 
     monkeypatch.setattr(
         "modules.agent_protocol.services.stream_chat",
@@ -503,9 +546,9 @@ async def test_agent_protocol_run_fails_on_agent_exception(
         event_broker=broker,
     )
 
-    thread_id = str(uuid4())
+    thread_id = str(conversation_id)
 
-    run_id = service.start_run(
+    run_id = await service.start_run(
         thread_id=thread_id,
         input_data={
             "messages": [
@@ -517,18 +560,181 @@ async def test_agent_protocol_run_fails_on_agent_exception(
         },
     )
 
-    run = manager.get_run(run_id)
+    task = manager._tasks[run_id]
+    await task
 
-    await run.task
-
-    assert run.status == RunStatus.FAILED
+    run = await manager.get_run(run_id)
+    assert run is not None
+    assert run.status == RunStatus.FAILED.value
     assert run.error == "Agent execution failed"
     assert run.finished_at is not None
 
-    assert manager.get_active_run(thread_id) is None
+    assert await manager.get_active_run(conversation_id) is None
 
     last_event = broker.events[-1]
-
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
     assert last_event.params.data["error"] == "Agent execution failed"
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_successfully(conversation_id):
+    manager = RunManager()
+    run = await manager.create_run(conversation_id)
+
+    async def execution():
+        await asyncio.sleep(10)
+
+    task = await manager.execute_run(run.id, execution)
+
+    # Allow the execution task to start.
+    await asyncio.sleep(0)
+
+    service = AgentProtocolService(
+        agent=None,
+        run_manager=manager,
+        event_broker=FakeEventBroker(),
+    )
+
+    await service.cancel_run(
+        thread_id=str(conversation_id),
+        run_id=run.id,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    updated_run = await manager.get_run(run.id)
+    assert updated_run is not None
+    assert updated_run.status == RunStatus.CANCELLED.value
+    assert updated_run.finished_at is not None
+    assert await manager.get_active_run(conversation_id) is None
+
+
+@pytest.mark.asyncio
+async def test_cancel_nonexistent_run(conversation_id):
+    manager = RunManager()
+    service = AgentProtocolService(
+        agent=None,
+        run_manager=manager,
+        event_broker=FakeEventBroker(),
+    )
+
+    with pytest.raises(ValueError, match="Run not found"):
+        await service.cancel_run(
+            thread_id=str(conversation_id),
+            run_id=uuid4(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_cancel_run_from_different_thread(
+    conversation_id,
+    second_conversation_id,
+):
+    manager = RunManager()
+    run = await manager.create_run(conversation_id)
+
+    service = AgentProtocolService(
+        agent=None,
+        run_manager=manager,
+        event_broker=FakeEventBroker(),
+    )
+
+    with pytest.raises(ValueError, match="Run not found"):
+        await service.cancel_run(
+            thread_id=str(second_conversation_id),
+            run_id=run.id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_agent_protocol_recovers_after_failed_run(
+    monkeypatch,
+    mock_message_persistence,
+    conversation_id,
+):
+    manager = RunManager()
+    broker = FakeEventBroker()
+    call_count = 0
+
+    async def fake_stream_chat(agent, message, thread_id):
+        nonlocal call_count
+        call_count += 1
+
+        if call_count == 1:
+            raise RuntimeError("Agent execution failed")
+            yield
+
+        yield {"type": "token", "content": "Recovery "}
+        yield {"type": "token", "content": "successful"}
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.stream_chat",
+        fake_stream_chat,
+    )
+
+    service = AgentProtocolService(
+        agent=object(),
+        run_manager=manager,
+        event_broker=broker,
+    )
+
+    thread_id = str(conversation_id)
+
+    # First run intentionally fails.
+    first_run_id = await service.start_run(
+        thread_id=thread_id,
+        input_data={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "First attempt",
+                }
+            ]
+        },
+    )
+
+    first_task = manager._tasks[first_run_id]
+    await first_task
+
+    first_run = await manager.get_run(first_run_id)
+    assert first_run is not None
+    assert first_run.status == RunStatus.FAILED.value
+    assert await manager.get_active_run(conversation_id) is None
+
+    # Second run on the same thread should succeed.
+    second_run_id = await service.start_run(
+        thread_id=thread_id,
+        input_data={
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Retry after failure",
+                }
+            ]
+        },
+    )
+
+    second_task = manager._tasks[second_run_id]
+    await second_task
+
+    second_run = await manager.get_run(second_run_id)
+    assert second_run is not None
+    assert second_run_id != first_run_id
+    assert second_run.status == RunStatus.COMPLETED.value
+    assert second_run.finished_at is not None
+    assert await manager.get_active_run(conversation_id) is None
+
+    # Verify lifecycle events for both runs.
+    lifecycle_events = [
+        (published_run_id, event.params.data["event"])
+        for event, published_run_id in zip(
+            broker.events,
+            broker.published_run_ids,
+        )
+        if event.method == "lifecycle"
+    ]
+
+    assert (str(first_run_id), "failed") in lifecycle_events
+    assert (str(second_run_id), "completed") in lifecycle_events
