@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     # Redis
     redis_url: str | None = None
     integration_encryption_key: str
+    github_client_id: str | None = None
+    github_client_secret: str | None = None
+    github_oauth_callback_url: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -29,6 +29,52 @@ def normalize_activity_event(
     )
 
 
+def normalize_agent_activity_event(
+    event: dict[str, Any],
+    run_id: str,
+) -> ProtocolEvent:
+    activity_type = event["activity_type"]
+    data: dict[str, Any] = {
+        "type": activity_type,
+        "run_id": run_id,
+        "status": event["status"],
+    }
+
+    if activity_type in {"tool_start", "tool_end", "tool_error"}:
+        data["tool_call_id"] = event["tool_call_id"]
+        data["tool_name"] = event["tool_name"]
+        provider = event.get("provider")
+        if isinstance(provider, str) and provider:
+            data["provider"] = provider
+
+    return ProtocolEvent(
+        method="activity",
+        params=EventParams(
+            namespace=[],
+            timestamp=int(datetime.now(timezone.utc).timestamp() * 1000),
+            data=data,
+        ),
+    )
+
+
+def normalize_activity_end_event(
+    status: str,
+    run_id: str,
+) -> ProtocolEvent:
+    return ProtocolEvent(
+        method="activity",
+        params=EventParams(
+            namespace=[],
+            timestamp=int(datetime.now(timezone.utc).timestamp() * 1000),
+            data={
+                "type": "activity_end",
+                "run_id": run_id,
+                "status": status,
+            },
+        ),
+    )
+
+
 def normalize_token_event(event: dict[str, Any]) -> ProtocolEvent:
     return ProtocolEvent(
         method="messages",

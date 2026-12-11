@@ -48,6 +48,15 @@ async def stream_chat(
     }
 
     active_subagents = set()
+    started_tool_calls: dict[str, dict[str, str | None]] = {}
+    completed_tool_calls: set[str] = set()
+    response_started = False
+
+    yield {
+        "type": "agent_activity",
+        "activity_type": "thinking",
+        "status": "running",
+    }
 
     async for event in agent.astream_events(
         {"messages": [{"role": "user", "content": message}]},
@@ -57,6 +66,55 @@ async def stream_chat(
         event_type = event.get("event")
         name = event.get("name")
         run_id = event.get("run_id")
+        event_data = event.get("data")
+        metadata = event.get("metadata")
+
+        if event_type == "on_tool_start" and run_id:
+            tool_call_id = str(run_id)
+            if tool_call_id in started_tool_calls:
+                continue
+
+            provider = (
+                metadata.get("provider")
+                if isinstance(metadata, dict)
+                and isinstance(metadata.get("provider"), str)
+                else None
+            )
+            tool_name = name if isinstance(name, str) else "unknown_tool"
+            started_tool_calls[tool_call_id] = {
+                "tool_name": tool_name,
+                "provider": provider,
+            }
+            yield {
+                "type": "agent_activity",
+                "activity_type": "tool_start",
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "provider": provider,
+                "status": "running",
+            }
+            continue
+
+        if event_type in {"on_tool_end", "on_tool_error"} and run_id:
+            tool_call_id = str(run_id)
+            tool = started_tool_calls.get(tool_call_id)
+            if tool is None or tool_call_id in completed_tool_calls:
+                continue
+
+            completed_tool_calls.add(tool_call_id)
+            yield {
+                "type": "agent_activity",
+                "activity_type": (
+                    "tool_end" if event_type == "on_tool_end" else "tool_error"
+                ),
+                "tool_call_id": tool_call_id,
+                "tool_name": tool["tool_name"],
+                "provider": tool["provider"],
+                "status": (
+                    "completed" if event_type == "on_tool_end" else "failed"
+                ),
+            }
+            continue
 
         # Subagent started
         if event_type == "on_chain_start" and name in {
@@ -91,10 +149,17 @@ async def stream_chat(
             if active_subagents:
                 continue
 
-            chunk = event.get("data", {}).get("chunk")
+            chunk = event_data.get("chunk") if isinstance(event_data, dict) else None
             content = getattr(chunk, "content", "")
 
             if isinstance(content, str) and content:
+                if not response_started:
+                    response_started = True
+                    yield {
+                        "type": "agent_activity",
+                        "activity_type": "response_start",
+                        "status": "running",
+                    }
                 yield AgentTokenEvent(
                     content=content,
                 ).model_dump()
@@ -107,6 +172,13 @@ async def stream_chat(
                 )
 
                 if text_content:
+                    if not response_started:
+                        response_started = True
+                        yield {
+                            "type": "agent_activity",
+                            "activity_type": "response_start",
+                            "status": "running",
+                        }
                     yield AgentTokenEvent(
                         content=text_content,
                     ).model_dump()

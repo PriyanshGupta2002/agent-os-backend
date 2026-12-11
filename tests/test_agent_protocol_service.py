@@ -143,6 +143,14 @@ async def test_execute_publishes_protocol_events(
             "agent": "researcher",
             "status": "started",
         }
+        yield {
+            "type": "agent_activity",
+            "activity_type": "tool_start",
+            "tool_call_id": "tool-run-1",
+            "tool_name": "search_repositories",
+            "provider": "github",
+            "status": "running",
+        }
         yield {"type": "token", "content": "Hello "}
         yield {"type": "token", "content": "AgentOS"}
         yield {"type": "done"}
@@ -186,19 +194,24 @@ async def test_execute_publishes_protocol_events(
 
     # Verify protocol events.
     events = broker.events
-    assert len(events) == 8
+    assert len(events) == 10
     assert events[0].params.data["event"] == "message-start"
     assert events[1].params.data["event"] == "content-block-start"
     assert events[2].method == "lifecycle"
-    assert events[3].params.data["delta"]["text"] == "Hello "
-    assert events[4].params.data["delta"]["text"] == "AgentOS"
-    assert events[5].params.data["event"] == "content-block-finish"
-    assert events[6].params.data["event"] == "message-finish"
-    assert events[7].method == "lifecycle"
-    assert events[7].params.data["event"] == "completed"
+    assert events[3].method == "activity"
+    assert events[3].params.data["type"] == "tool_start"
+    assert events[3].params.data["run_id"] == str(run_id)
+    assert events[4].params.data["delta"]["text"] == "Hello "
+    assert events[5].params.data["delta"]["text"] == "AgentOS"
+    assert events[6].method == "activity"
+    assert events[6].params.data["type"] == "activity_end"
+    assert events[7].params.data["event"] == "content-block-finish"
+    assert events[8].params.data["event"] == "message-finish"
+    assert events[9].method == "lifecycle"
+    assert events[9].params.data["event"] == "completed"
 
     # Every event must belong to the same run.
-    assert len(broker.published_run_ids) == 8
+    assert len(broker.published_run_ids) == 10
     assert all(
         published_run_id == str(run_id) for published_run_id in broker.published_run_ids
     )
@@ -247,6 +260,13 @@ async def test_execute_publishes_failure_event(
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
     assert last_event.params.data["error"] == "Agent execution failed"
+    activity_end = next(
+        event
+        for event in broker.events
+        if event.method == "activity"
+        and event.params.data["type"] == "activity_end"
+    )
+    assert activity_end.params.data["status"] == "failed"
 
     assert all(
         published_run_id == str(run_id) for published_run_id in broker.published_run_ids

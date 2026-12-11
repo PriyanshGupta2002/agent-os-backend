@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -108,3 +109,80 @@ async def test_execute_tool_propagates_errors(
             tool_name="list_repositories",
             arguments={},
         )
+
+
+@pytest.mark.asyncio
+async def test_mcp_sessions_use_explicit_timeouts_for_generic_and_github(
+    monkeypatch,
+):
+    client_options = []
+
+    class FakeHttpClient:
+        def __init__(self, **kwargs):
+            client_options.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    @asynccontextmanager
+    async def fake_transport(url, *, http_client):
+        yield object(), object()
+
+    class FakeClientSession:
+        def __init__(self, read_stream, write_stream):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def initialize(self):
+            return None
+
+    class FakeStorage:
+        def __init__(self, *, user_id, integration_id):
+            pass
+
+        async def get_client_info(self):
+            return object()
+
+    monkeypatch.setattr(mcp_client.httpx2, "AsyncClient", FakeHttpClient)
+    monkeypatch.setattr(mcp_client, "streamable_http_client", fake_transport)
+    monkeypatch.setattr(mcp_client, "ClientSession", FakeClientSession)
+    monkeypatch.setattr(mcp_client, "validate_mcp_server_url", lambda url: url)
+    monkeypatch.setattr(mcp_client, "DatabaseOAuthTokenStorage", FakeStorage)
+    monkeypatch.setattr(mcp_client.settings, "github_client_id", "client-id")
+    monkeypatch.setattr(mcp_client.settings, "github_client_secret", "client-secret")
+    monkeypatch.setattr(
+        mcp_client.settings,
+        "github_oauth_callback_url",
+        "https://example.com/callback",
+    )
+
+    async with mcp_client.create_mcp_session("https://example.com/mcp"):
+        pass
+
+    async with mcp_client.create_github_mcp_session(
+        user_id=uuid4(),
+        integration_id=uuid4(),
+    ):
+        pass
+
+    assert len(client_options) == 2
+    for options in client_options:
+        timeout = options["timeout"]
+        assert timeout.connect == 10.0
+        assert timeout.read == 120.0
+        assert timeout.write == 30.0
+        assert timeout.pool == 10.0
+
+    assert "auth" not in client_options[0]
+    assert isinstance(
+        client_options[1]["auth"],
+        mcp_client.DatabaseBackedOAuthClientProvider,
+    )

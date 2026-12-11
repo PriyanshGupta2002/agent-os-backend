@@ -7,6 +7,8 @@ from modules.agent_protocol.redis_broker import RedisEventBroker
 from modules.agent_protocol.event_normalizer import (
     create_message_id,
     normalize_activity_event,
+    normalize_activity_end_event,
+    normalize_agent_activity_event,
     normalize_token_event,
     normalize_message_start,
     normalize_content_block_start,
@@ -122,6 +124,12 @@ class AgentProtocolService:
                 if event["type"] == "activity":
                     protocol_event = normalize_activity_event(event)
 
+                elif event["type"] == "agent_activity":
+                    protocol_event = normalize_agent_activity_event(
+                        event,
+                        run_id=str(run_id),
+                    )
+
                 elif event["type"] == "token":
                     content_chunks.append(event["content"])
                     protocol_event = normalize_token_event(event)
@@ -150,6 +158,12 @@ class AgentProtocolService:
 
             await self.event_broker.publish(
                 thread_id,
+                normalize_activity_end_event("completed", str(run_id)),
+                str(run_id),
+            )
+
+            await self.event_broker.publish(
+                thread_id,
                 normalize_content_block_finish(full_content),
                 str(run_id),
             )
@@ -171,12 +185,22 @@ class AgentProtocolService:
         except asyncio.CancelledError:
             await self.event_broker.publish(
                 thread_id,
+                normalize_activity_end_event("interrupted", str(run_id)),
+                str(run_id),
+            )
+            await self.event_broker.publish(
+                thread_id,
                 normalize_run_lifecycle_event("interrupted"),
                 str(run_id),
             )
             raise
 
         except Exception as exc:
+            await self.event_broker.publish(
+                thread_id,
+                normalize_activity_end_event("failed", str(run_id)),
+                str(run_id),
+            )
             await self.event_broker.publish(
                 thread_id,
                 normalize_run_lifecycle_event(
