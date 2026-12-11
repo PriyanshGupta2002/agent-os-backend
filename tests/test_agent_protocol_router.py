@@ -85,6 +85,7 @@ async def test_start_run_success(client, test_app, monkeypatch):
     mock_service.start_run.assert_awaited_once_with(
         thread_id=str(thread_id),
         input_data={"messages": [{"role": "user", "content": "Hello AgentOS"}]},
+        user_id=user.id,
     )
 
 

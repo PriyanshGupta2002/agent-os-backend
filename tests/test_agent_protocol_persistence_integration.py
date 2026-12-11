@@ -77,6 +77,7 @@ async def test_agent_protocol_persists_user_and_assistant_messages(
         run_id=run_id,
         thread_id=str(conversation.id),
         message="Hello AgentOS",
+        user_id=user.id,
     )
 
     # Assert: verify persisted messages

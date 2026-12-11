@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, String, Text, func, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -50,4 +50,13 @@ class Run(Base):
     error: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_active_run_per_thread",
+            "thread_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'running')"),
+        ),
     )

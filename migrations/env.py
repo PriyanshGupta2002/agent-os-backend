@@ -16,7 +16,7 @@ from modules.authentication.models import User
 from modules.conversations.models import Conversation
 from modules.chat.models import Message
 from modules.runs.models import Run
-
+from modules.integrations.models import IntegrationConnection
 
 from core.config import settings
 from db.base import Base

@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     # Redis
     redis_url: str | None = None
+    integration_encryption_key: str
 
     model_config = SettingsConfigDict(
         env_file=".env",

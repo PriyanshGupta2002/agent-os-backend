@@ -9,19 +9,24 @@ from modules.authentication.schemas import (
     UserResponse,
     LoginRequest,
     LoginResponse,
+    RefreshRequest,
+    RefreshResponse,
 )
 
 from modules.authentication.services import (
     register_user,
     login_user,
+    refresh_access_token,
     UserAlreadyExistsError,
     InvalidCredentialsError,
     InactiveUserError,
+    InvalidRefreshTokenError,
 )
 
 
 from modules.authentication.dependencies import get_current_user
 from modules.authentication.models import User
+from core.config import settings
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -56,7 +61,7 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        user, access_token = await login_user(
+        user, access_token, refresh_token = await login_user(
             db=db,
             email=str(request.email),
             password=request.password,
@@ -64,6 +69,9 @@ async def login(
 
         return LoginResponse(
             access_token=access_token,
+            refresh_token=refresh_token,
+            expires_in=settings.access_token_expire_minutes * 60,
+            refresh_token_expires_in=settings.refresh_token_expire_days * 86400,
             user=user,
         )
 
@@ -78,6 +86,28 @@ async def login(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),
+        ) from exc
+
+
+@router.post("/refresh", response_model=RefreshResponse)
+async def refresh(
+    request: RefreshRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        access_token = await refresh_access_token(
+            db=db,
+            refresh_token=request.refresh_token,
+        )
+        return RefreshResponse(
+            access_token=access_token,
+            expires_in=settings.access_token_expire_minutes * 60,
+        )
+    except InvalidRefreshTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
 

@@ -20,21 +20,29 @@ from db.session import AsyncSessionLocal
 from modules.chat.services import save_message
 
 
+from agents.supervisor import create_agent
+from modules.integrations.service import build_user_integration_tools
+from db.session import AsyncSessionLocal
+
+
 class AgentProtocolService:
     def __init__(
         self,
         agent: Any,
         run_manager: RunManager,
         event_broker: RedisEventBroker,
+        checkpointer: Any = None,
     ):
         self.agent = agent
         self.run_manager = run_manager
         self.event_broker = event_broker
+        self.checkpointer = checkpointer
 
     async def start_run(
         self,
         thread_id: str,
         input_data: dict[str, Any],
+        user_id: UUID,
     ) -> UUID:
         messages = input_data.get("messages", [])
 
@@ -56,6 +64,7 @@ class AgentProtocolService:
                 run.id,
                 thread_id,
                 message,
+                user_id,
             ),
         )
 
@@ -66,11 +75,17 @@ class AgentProtocolService:
         run_id: UUID,
         thread_id: str,
         message: str,
+        user_id: UUID,
     ):
 
         try:
 
             async with AsyncSessionLocal() as db:
+                tools = await build_user_integration_tools(
+                    db=db,
+                    user_id=user_id,
+                )
+
                 await save_message(
                     db=db,
                     conversation_id=UUID(thread_id),
@@ -79,6 +94,11 @@ class AgentProtocolService:
                 )
             message_id = create_message_id()
             content_chunks = []
+
+            agent = create_agent(
+                checkpointer=self.checkpointer,
+                tools=tools,
+            )
 
             # Start assistant message
             await self.event_broker.publish(
@@ -95,7 +115,7 @@ class AgentProtocolService:
             )
 
             async for event in stream_chat(
-                self.agent,
+                agent=agent,
                 message=message,
                 thread_id=thread_id,
             ):

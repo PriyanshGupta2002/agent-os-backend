@@ -1,6 +1,6 @@
 import asyncio
 from uuid import UUID, uuid4
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -84,6 +84,14 @@ async def second_conversation_id():
 @pytest.fixture
 def mock_message_persistence(monkeypatch):
     save_mock = AsyncMock()
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.build_user_integration_tools",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.create_agent",
+        Mock(return_value=object()),
+    )
 
     class FakeAsyncSession:
         async def __aenter__(self):
@@ -158,6 +166,7 @@ async def test_execute_publishes_protocol_events(
         run_id=run_id,
         thread_id=thread_id,
         message="Say hello",
+        user_id=uuid4(),
     )
 
     # Verify user and assistant message persistence.
@@ -224,6 +233,7 @@ async def test_execute_publishes_failure_event(
             run_id=run_id,
             thread_id=thread_id,
             message="Test",
+            user_id=uuid4(),
         )
 
     # Only the user message should be saved.
@@ -285,6 +295,7 @@ async def test_cancel_run_publishes_interrupted_event(
                 }
             ]
         },
+        user_id=uuid4(),
     )
 
     # Wait until agent execution starts before cancelling.
@@ -358,6 +369,7 @@ async def test_execute_fails_when_assistant_message_persistence_fails(
             run_id=run_id,
             thread_id=thread_id,
             message="Say hello",
+            user_id=uuid4(),
         )
 
     assert mock_message_persistence.await_count == 2
@@ -401,6 +413,7 @@ async def test_execute_publishes_failure_when_user_message_persistence_fails(
             run_id=run_id,
             thread_id=thread_id,
             message="Hello AgentOS",
+            user_id=uuid4(),
         )
 
     assert mock_message_persistence.await_count == 1
@@ -444,6 +457,7 @@ async def test_cancel_run_during_user_message_persistence(
                 }
             ]
         },
+        user_id=uuid4(),
     )
 
     await asyncio.wait_for(persistence_started.wait(), timeout=5)
@@ -500,6 +514,7 @@ async def test_agent_protocol_run_completes_successfully(
                 }
             ]
         },
+        user_id=uuid4(),
     )
 
     task = manager._tasks[run_id]
@@ -558,6 +573,7 @@ async def test_agent_protocol_run_fails_on_agent_exception(
                 }
             ]
         },
+        user_id=uuid4(),
     )
 
     task = manager._tasks[run_id]
@@ -693,6 +709,7 @@ async def test_agent_protocol_recovers_after_failed_run(
                 }
             ]
         },
+        user_id=uuid4(),
     )
 
     first_task = manager._tasks[first_run_id]
@@ -714,6 +731,7 @@ async def test_agent_protocol_recovers_after_failed_run(
                 }
             ]
         },
+        user_id=uuid4(),
     )
 
     second_task = manager._tasks[second_run_id]

@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from modules.chat.router import router as chat_router
 from modules.authentication.router import router as auth_router
 from modules.conversations.router import router as conversations_router
@@ -18,6 +19,7 @@ from modules.agent_protocol.services import AgentProtocolService
 from modules.runs.manager import RunManager
 
 from modules.agent_protocol.router import router as agent_protocol_router
+from modules.runs.router import router as runs_router
 
 
 @asynccontextmanager
@@ -49,6 +51,7 @@ async def lifespan(app: FastAPI):
                 app.state.agent,
                 app.state.run_manager,
                 app.state.event_broker,
+                checkpointer=checkpointer,
             )
 
             yield
@@ -64,6 +67,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 
 app.include_router(chat_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
@@ -74,6 +85,7 @@ app.include_router(
     prefix="/api/v1",
 )
 app.include_router(agent_protocol_router, prefix="/api/v1")
+app.include_router(runs_router, prefix="/api/v1")
 
 
 @app.get("/api/health")

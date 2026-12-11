@@ -69,6 +69,7 @@ async def start_run(
         run_id = await request.app.state.agent_protocol_service.start_run(
             thread_id=str(thread_id),
             input_data=payload.params.input,
+            user_id=current_user.id,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -126,11 +127,16 @@ async def stream_run_events(
 
                 yield (f"id: {event.seq}\n" f"data: {event_data}\n\n")
 
-                if event.method == "lifecycle" and event.params.data.get("event") in {
-                    "completed",
-                    "failed",
-                    "interrupted",
-                }:
+                if (
+                    event.method == "lifecycle"
+                    and not event.params.namespace
+                    and event.params.data.get("event")
+                    in {
+                        "completed",
+                        "failed",
+                        "interrupted",
+                    }
+                ):
                     break
 
         except ReplayGapError as exc:

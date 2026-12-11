@@ -47,6 +47,31 @@ def create_access_token(
     )
 
 
+def create_refresh_token(
+    subject: str,
+    expires_delta: timedelta | None = None,
+) -> str:
+    """Create a signed JWT refresh token."""
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + (
+        expires_delta or timedelta(days=settings.refresh_token_expire_days)
+    )
+
+    payload: dict[str, Any] = {
+        "sub": subject,
+        "iat": now,
+        "exp": expires_at,
+        "type": "refresh",
+    }
+
+    return jwt.encode(
+        payload,
+        settings.secret_key,
+        algorithm=settings.algorithm,
+    )
+
+
 def decode_access_token(token: str) -> dict[str, Any]:
     """Decode and validate an access token."""
 
@@ -57,6 +82,21 @@ def decode_access_token(token: str) -> dict[str, Any]:
     )
 
     if payload.get("type") != "access":
+        raise jwt.InvalidTokenError("Invalid token type")
+
+    return payload
+
+
+def decode_refresh_token(token: str) -> dict[str, Any]:
+    """Decode and validate a refresh token."""
+
+    payload = jwt.decode(
+        token,
+        settings.secret_key,
+        algorithms=[settings.algorithm],
+    )
+
+    if payload.get("type") != "refresh":
         raise jwt.InvalidTokenError("Invalid token type")
 
     return payload

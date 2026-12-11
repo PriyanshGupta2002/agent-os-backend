@@ -130,3 +130,22 @@ class RedisEventBroker:
                     last_id = message_id
 
                     yield event
+
+    async def list_events(
+        self,
+        thread_id: str,
+        run_id: str,
+        count: int = 500,
+    ) -> list[ProtocolEvent]:
+        stream_key, _ = self._get_keys(thread_id, run_id)
+        entries = await self.redis.xrevrange(
+            stream_key,
+            max="+",
+            min="-",
+            count=count,
+        )
+
+        return [
+            ProtocolEvent.model_validate_json(fields["event"])
+            for _, fields in reversed(entries)
+        ]

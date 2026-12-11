@@ -3,6 +3,9 @@ import os
 from dotenv import load_dotenv
 from langchain_openrouter import ChatOpenRouter
 from deepagents import create_deep_agent
+from collections.abc import Sequence
+from langchain_core.tools import BaseTool
+from typing import Any
 
 load_dotenv()
 
@@ -51,7 +54,10 @@ email_writer = {
 }
 
 
-def create_agent(checkpointer):
+def create_agent(
+    checkpointer,
+    tools: Sequence[BaseTool | Any] | None = None,
+):
     # 4. Create Deep Agent
     agent = create_deep_agent(
         model=model,
@@ -74,6 +80,7 @@ def create_agent(checkpointer):
             researcher,
             email_writer,
         ],
+        tools=tools,
         checkpointer=checkpointer,
     )
     return agent
