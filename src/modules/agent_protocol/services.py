@@ -35,6 +35,9 @@ from modules.integrations.diagnostics import (
 
 logger = logging.getLogger(__name__)
 
+MAX_INPUT_CHARS = 20_000
+RUN_TIMEOUT_SECONDS = 300
+
 
 class AgentProtocolService:
     def __init__(
@@ -67,6 +70,9 @@ class AgentProtocolService:
 
         if not isinstance(message, str) or not message.strip():
             raise ValueError("Message content must be a non-empty string")
+
+        if len(message) > MAX_INPUT_CHARS:
+            raise ValueError(f"Message exceeds {MAX_INPUT_CHARS} characters")
 
         thread_uuid = UUID(thread_id)
 
@@ -171,35 +177,36 @@ class AgentProtocolService:
                 str(run_id),
             )
 
-            async for event in stream_chat(
-                agent=agent,
-                message=message,
-                thread_id=thread_id,
-            ):
-                if event["type"] == "activity":
-                    protocol_event = normalize_activity_event(event)
+            async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
+                async for event in stream_chat(
+                    agent=agent,
+                    message=message,
+                    thread_id=thread_id,
+                ):
+                    if event["type"] == "activity":
+                        protocol_event = normalize_activity_event(event)
 
-                elif event["type"] == "agent_activity":
-                    protocol_event = normalize_agent_activity_event(
-                        event,
-                        run_id=str(run_id),
+                    elif event["type"] == "agent_activity":
+                        protocol_event = normalize_agent_activity_event(
+                            event,
+                            run_id=str(run_id),
+                        )
+
+                    elif event["type"] == "token":
+                        content_chunks.append(event["content"])
+                        protocol_event = normalize_token_event(event)
+
+                    elif event["type"] == "done":
+                        continue
+
+                    else:
+                        continue
+
+                    await self.event_broker.publish(
+                        thread_id,
+                        protocol_event,
+                        str(run_id),
                     )
-
-                elif event["type"] == "token":
-                    content_chunks.append(event["content"])
-                    protocol_event = normalize_token_event(event)
-
-                elif event["type"] == "done":
-                    continue
-
-                else:
-                    continue
-
-                await self.event_broker.publish(
-                    thread_id,
-                    protocol_event,
-                    str(run_id),
-                )
 
             # Finish content block
             full_content = "".join(content_chunks)
@@ -251,6 +258,10 @@ class AgentProtocolService:
             raise
 
         except Exception as exc:
+            # Exception text can carry URLs or provider details: keep it server-side.
+            logger.error(
+                "agent.run.failed run_id=%s error_type=%s", run_id, type(exc).__name__
+            )
             await self.event_broker.publish(
                 thread_id,
                 normalize_activity_end_event("failed", str(run_id)),
@@ -260,7 +271,7 @@ class AgentProtocolService:
                 thread_id,
                 normalize_run_lifecycle_event(
                     "failed",
-                    error=str(exc),
+                    error="The run failed. Please try again.",
                 ),
                 str(run_id),
             )

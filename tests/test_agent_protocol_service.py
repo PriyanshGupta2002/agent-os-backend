@@ -272,7 +272,7 @@ async def test_execute_publishes_failure_event(
     last_event = broker.events[-1]
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
-    assert last_event.params.data["error"] == "Agent execution failed"
+    assert last_event.params.data["error"] == "The run failed. Please try again."
     activity_end = next(
         event
         for event in broker.events
@@ -454,7 +454,7 @@ async def test_execute_publishes_failure_when_user_message_persistence_fails(
     last_event = broker.events[-1]
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
-    assert last_event.params.data["error"] == "User message persistence failed"
+    assert last_event.params.data["error"] == "The run failed. Please try again."
 
 
 @pytest.mark.asyncio
@@ -623,7 +623,7 @@ async def test_agent_protocol_run_fails_on_agent_exception(
     last_event = broker.events[-1]
     assert last_event.method == "lifecycle"
     assert last_event.params.data["event"] == "failed"
-    assert last_event.params.data["error"] == "Agent execution failed"
+    assert last_event.params.data["error"] == "The run failed. Please try again."
 
 
 @pytest.mark.asyncio

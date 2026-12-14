@@ -5,7 +5,11 @@ from agents import supervisor
 
 def test_create_agent_accepts_dynamic_tools(monkeypatch):
     fake_agent = object()
-    fake_tools = [Mock(), Mock()]
+    fake_tools = []
+    for name in ("list_issues", "delete_repo"):
+        tool = Mock()
+        tool.name = name
+        fake_tools.append(tool)
     captured = {}
 
     def mock_create_deep_agent(**kwargs):
@@ -24,7 +28,10 @@ def test_create_agent_accepts_dynamic_tools(monkeypatch):
     )
 
     assert result is fake_agent
-    assert captured["tools"] is fake_tools
+    assert captured["tools"] == fake_tools[:1]
+    specs = {spec["name"]: spec for spec in captured["subagents"]}
+    assert specs["email-writer"]["tools"] == []
+    assert all(spec["middleware"] for spec in specs.values())
 
 
 def test_create_agent_without_tools_remains_compatible(monkeypatch):
@@ -46,4 +53,4 @@ def test_create_agent_without_tools_remains_compatible(monkeypatch):
     )
 
     assert result is fake_agent
-    assert captured["tools"] is None
+    assert captured["tools"] == []

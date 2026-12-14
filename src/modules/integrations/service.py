@@ -372,6 +372,10 @@ async def create_user_integration(
     if auth_type == "none" and access_token:
         raise ValueError("Access token is not allowed with none authentication")
 
+    # "github" selects the OAuth code path; it is not available to custom servers.
+    if data["provider"].strip().lower() == "github":
+        raise ValueError("Use the GitHub connect flow for GitHub integrations")
+
     # Validate MCP server connection before saving.
     validate_mcp_server_url(data["server_url"])
     mcp_tools = await discover_tools(

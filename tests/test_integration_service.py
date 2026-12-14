@@ -322,7 +322,7 @@ async def test_first_discovery_connects_to_github_and_caches_tool_metadata(
 
     assert [tool.name for tool in tools] == ["list_repositories"]
     assert tools[0].description == mcp_tool.description
-    assert "owner" in tools[0].args_schema.model_fields
+    assert "owner" in tools[0].args_schema["properties"]
     discover.assert_awaited_once_with(
         user_id=user_id,
         integration_id=integration_id,
@@ -924,7 +924,7 @@ async def test_create_user_integration_success(monkeypatch):
         db=db,
         user_id=user_id,
         data={
-            "provider": "github",
+            "provider": "custom",
             "name": "GitHub",
             "server_url": "https://example.com/mcp",
             "auth_type": "bearer",
@@ -933,7 +933,7 @@ async def test_create_user_integration_success(monkeypatch):
     )
 
     assert result.user_id == user_id
-    assert result.provider == "github"
+    assert result.provider == "custom"
     assert result.status == "connected"
     assert result.credentials_encrypted == "encrypted-token"
 
@@ -954,7 +954,7 @@ async def test_create_user_integration_rejects_bearer_without_token():
             db=db,
             user_id=uuid4(),
             data={
-                "provider": "github",
+                "provider": "custom",
                 "name": "GitHub",
                 "server_url": "https://example.com/mcp",
                 "auth_type": "bearer",
@@ -978,7 +978,7 @@ async def test_create_user_integration_rejects_token_with_none_auth():
             db=db,
             user_id=uuid4(),
             data={
-                "provider": "github",
+                "provider": "custom",
                 "name": "GitHub",
                 "server_url": "https://example.com/mcp",
                 "auth_type": "none",
@@ -1002,7 +1002,7 @@ async def test_create_user_integration_rejects_bearer_without_token():
             db=db,
             user_id=uuid4(),
             data={
-                "provider": "github",
+                "provider": "custom",
                 "name": "GitHub",
                 "server_url": "https://example.com/mcp",
                 "auth_type": "bearer",
@@ -1026,7 +1026,7 @@ async def test_create_user_integration_rejects_token_with_none_auth():
             db=db,
             user_id=uuid4(),
             data={
-                "provider": "github",
+                "provider": "custom",
                 "name": "GitHub",
                 "server_url": "https://example.com/mcp",
                 "auth_type": "none",
@@ -1063,7 +1063,7 @@ async def test_create_user_integration_does_not_save_on_discovery_failure(
             db=db,
             user_id=uuid4(),
             data={
-                "provider": "github",
+                "provider": "custom",
                 "name": "GitHub",
                 "server_url": "https://example.com/mcp",
                 "auth_type": "none",

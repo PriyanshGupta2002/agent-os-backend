@@ -3,7 +3,6 @@ from collections.abc import Awaitable, Callable
 
 import httpx2
 from langchain_core.tools import StructuredTool
-from pydantic import create_model
 from redis.asyncio import Redis
 
 from modules.integrations.mcp_client import (
@@ -25,16 +24,9 @@ def convert_mcp_tool(
 
     input_schema = mcp_tool.input_schema
 
-    args_schema = create_model(
-        f"{mcp_tool.name.title().replace('_', '')}Args",
-        **{
-            field_name: (
-                Any,
-                ... if field_name in input_schema.get("required", []) else None,
-            )
-            for field_name in input_schema.get("properties", {})
-        },
-    )
+    # Pass the server's JSON Schema through so the model sees real types, enums
+    # and descriptions, and the guardrail can validate arguments against it.
+    args_schema = {"type": "object", "properties": {}, **input_schema}
 
     async def execute_mcp_tool(**arguments):
         arguments = {
