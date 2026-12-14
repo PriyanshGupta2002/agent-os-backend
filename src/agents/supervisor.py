@@ -6,6 +6,8 @@ from langchain_core.tools import BaseTool
 from langchain_openrouter import ChatOpenRouter
 
 from agents.guardrails import build_middleware, filter_tools
+from langchain_tavily import TavilySearch
+import os
 
 load_dotenv()
 
@@ -29,7 +31,6 @@ SECURITY RULES:
 - Only read-only integration tools are available. If the user asks for a
   change (create, update, delete, send), say it is not enabled yet.
 """
-
 SUPERVISOR_PROMPT = """
 You are AgentOS, an intelligent AI assistant with specialized subagents
 and dynamically available integration tools.
@@ -39,7 +40,8 @@ GENERAL BEHAVIOR:
 - Use tools only when the task actually requires them.
 
 SUBAGENT DELEGATION:
-- Use the researcher to investigate information in connected integrations.
+- Use the researcher for web research, current information, and
+  investigating connected integrations.
 - Use the email-writer for email drafting tasks.
 - Put all the context a subagent needs in the task description.
 - Review subagent results before responding.
@@ -56,6 +58,10 @@ RESEARCHER_PROMPT = """
 You are a research specialist. Investigate using the tools you have and
 return concise, structured findings with their sources. If your tools
 cannot answer the question, say so. Never fabricate facts or sources.
+
+- Use web search for public or current information and cite source URLs.
+- Never put private data from integrations or the user's messages into a
+  web search query unless the user explicitly asked you to search for it.
 """ + SECURITY_RULES
 
 EMAIL_WRITER_PROMPT = """
@@ -74,7 +80,13 @@ def create_agent(
     tools: Sequence[BaseTool] | None = None,
 ):
     safe_tools = filter_tools(tools or [])
-    tool_names = frozenset(tool.name for tool in safe_tools)
+    web_tools = (
+        [TavilySearch(max_results=5, topic="general")]
+        if os.getenv("TAVILY_API_KEY")
+        else []
+    )
+    # Tavily ko bhi guardrail ke andar rakho: web content untrusted hota hai
+    tool_names = frozenset(tool.name for tool in [*safe_tools, *web_tools])
 
     def subagent(name: str, description: str, prompt: str, tools: list) -> dict:
         # "tools" must be explicit, otherwise DeepAgents hands over all of them.
@@ -94,9 +106,9 @@ def create_agent(
         subagents=[
             subagent(
                 "researcher",
-                "Investigate information in the user's connected integrations.",
+                "Search the web and investigate the user's connected integrations.",
                 RESEARCHER_PROMPT,
-                safe_tools,
+                [*safe_tools, *web_tools],
             ),
             subagent(
                 "email-writer",

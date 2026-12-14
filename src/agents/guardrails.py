@@ -29,8 +29,19 @@ MAX_TOOL_RESULT_CHARS = 20_000
 
 # Built-in DeepAgents tools. An MCP server must not be able to shadow them.
 RESERVED_TOOL_NAMES = frozenset(
-    {"task", "write_todos", "ls", "read_file", "write_file", "edit_file",
-     "delete", "glob", "grep", "execute", "compact_conversation"}
+    {
+        "task",
+        "write_todos",
+        "ls",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete",
+        "glob",
+        "grep",
+        "execute",
+        "compact_conversation",
+    }
 )
 
 # Fail closed: only tools whose names look read-only are exposed until an
@@ -38,6 +49,9 @@ RESERVED_TOOL_NAMES = frozenset(
 # server can call a destructive tool "get_x".
 READ_PREFIXES = ("get_", "list_", "search_")
 READ_SUFFIXES = ("_read", "_get", "_list")
+
+# READ_SUFFIXES ke neeche:
+TRUSTED_READ_TOOLS = frozenset({"tavily_search"})
 
 SECRET_PATTERN = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}"
@@ -51,7 +65,11 @@ SECRET_PATTERN = re.compile(
 
 def is_read_only(name: str) -> bool:
     name = name.lower()
-    return name.startswith(READ_PREFIXES) or name.endswith(READ_SUFFIXES)
+    return (
+        name in TRUSTED_READ_TOOLS
+        or name.startswith(READ_PREFIXES)
+        or name.endswith(READ_SUFFIXES)
+    )
 
 
 def filter_tools(tools: Sequence[BaseTool]) -> list[BaseTool]:
@@ -94,7 +112,9 @@ class ToolGuardrail(AgentMiddleware):
             return block("write_tool", "write operations are not enabled.")
 
         if SECRET_PATTERN.search(json.dumps(call["args"], default=str)):
-            return block("secret_in_args", "arguments contain what looks like a secret.")
+            return block(
+                "secret_in_args", "arguments contain what looks like a secret."
+            )
 
         schema = getattr(request.tool, "args_schema", None)
         if isinstance(schema, dict):
@@ -103,9 +123,13 @@ class ToolGuardrail(AgentMiddleware):
                 validator = Draft202012Validator(schema, registry=Registry())
                 error = next(validator.iter_errors(call["args"]), None)
             except (SchemaError, Exception) as exc:
-                return block("bad_schema", f"unusable tool schema ({type(exc).__name__}).")
+                return block(
+                    "bad_schema", f"unusable tool schema ({type(exc).__name__})."
+                )
             if error:
-                return reply(f"Invalid arguments: {error.message[:300]}. Fix and retry.")
+                return reply(
+                    f"Invalid arguments: {error.message[:300]}. Fix and retry."
+                )
 
         try:
             async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
@@ -118,15 +142,18 @@ class ToolGuardrail(AgentMiddleware):
         except Exception as exc:
             logger.warning(
                 "guardrail.tool_failed tool=%r error_type=%s",
-                name[:100], type(exc).__name__,
+                name[:100],
+                type(exc).__name__,
             )
             return reply("The tool failed. Continue without it or tell the user.")
 
         if not isinstance(result, ToolMessage):
             return result
 
-        text = result.content if isinstance(result.content, str) else json.dumps(
-            result.content, default=str
+        text = (
+            result.content
+            if isinstance(result.content, str)
+            else json.dumps(result.content, default=str)
         )
         text = SECRET_PATTERN.sub("[REDACTED]", text)
         if len(text) > MAX_TOOL_RESULT_CHARS:

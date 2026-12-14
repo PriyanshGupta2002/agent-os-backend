@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     github_client_id: str | None = None
     github_client_secret: str | None = None
     github_oauth_callback_url: str | None = None
+    database_ssl: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",
