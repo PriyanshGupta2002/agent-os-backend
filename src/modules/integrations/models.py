@@ -51,7 +51,7 @@ class IntegrationConnection(Base):
     )
 
     status: Mapped[str] = mapped_column(
-        String(20),
+        String(32),
         nullable=False,
         default="pending",
         index=True,

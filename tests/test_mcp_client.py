@@ -1,8 +1,13 @@
 from contextlib import asynccontextmanager
+import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
+from urllib.parse import parse_qs
 
 import pytest
+import httpx2
+from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthToken
 
 from modules.integrations import mcp_client
 
@@ -42,6 +47,47 @@ class FakeMCPSession:
             ],
             is_error=False,
         )
+
+
+class FakeOAuthStorage:
+    def __init__(self):
+        self.integration_id = uuid4()
+        self.mark_reauthorization_required = AsyncMock()
+
+
+def make_oauth_provider(storage=None):
+    storage = storage or FakeOAuthStorage()
+
+    async def no_redirect(url):
+        return None
+
+    async def no_callback():
+        raise AssertionError("Unexpected OAuth callback")
+
+    provider = mcp_client.DatabaseBackedOAuthClientProvider(
+        server_url=mcp_client.GITHUB_MCP_SERVER_URL,
+        client_metadata=OAuthClientMetadata(
+            redirect_uris=["https://example.com/callback"],
+            token_endpoint_auth_method="client_secret_post",
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+        ),
+        storage=storage,
+        redirect_handler=no_redirect,
+        callback_handler=no_callback,
+    )
+    provider.context.client_info = OAuthClientInformationFull(
+        client_id="client-id",
+        client_secret="client-secret",
+        token_endpoint_auth_method="client_secret_post",
+    )
+    provider.context.current_tokens = OAuthToken(
+        access_token="old-access-token",
+        refresh_token="old-refresh-token",
+        token_type="Bearer",
+        expires_in=0,
+    )
+    return provider, storage
 
 
 @pytest.fixture
@@ -186,3 +232,132 @@ async def test_mcp_sessions_use_explicit_timeouts_for_generic_and_github(
         client_options[1]["auth"],
         mcp_client.DatabaseBackedOAuthClientProvider,
     )
+
+
+@pytest.mark.asyncio
+async def test_github_refresh_uses_github_oauth_endpoint_and_required_form_fields(
+    caplog,
+):
+    provider, _ = make_oauth_provider()
+
+    request = await provider._refresh_token()
+    form = parse_qs(request.content.decode("utf-8"))
+
+    assert str(request.url) == "https://github.com/login/oauth/access_token"
+    assert form["grant_type"] == ["refresh_token"]
+    assert form["refresh_token"] == ["old-refresh-token"]
+    assert form["client_id"] == ["client-id"]
+    assert form["client_secret"] == ["client-secret"]
+    assert "client-secret" not in caplog.text
+    assert "old-refresh-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalid_refresh_token_marks_integration_for_reauthorization(caplog):
+    provider, storage = make_oauth_provider()
+    response = httpx2.Response(
+        400,
+        request=httpx2.Request("POST", mcp_client.GITHUB_OAUTH_TOKEN_URL),
+        headers={"content-type": "application/json"},
+        content=(
+            b'{"error":"invalid_grant",'
+            b'"error_description":"old-refresh-token is no longer valid"}'
+        ),
+    )
+
+    succeeded = await provider._handle_refresh_response(response)
+
+    assert not succeeded
+    storage.mark_reauthorization_required.assert_awaited_once()
+    assert "old-refresh-token" not in caplog.text
+    assert any(
+        record.http_status == 400
+        and record.sanitized_response_body["text"].find("[REDACTED]") >= 0
+        for record in caplog.records
+        if hasattr(record, "sanitized_response_body")
+    )
+
+
+@pytest.mark.asyncio
+async def test_successful_refresh_persists_rotated_refresh_token_expiry(monkeypatch):
+    storage = mcp_client.DatabaseOAuthTokenStorage(uuid4(), uuid4())
+    provider, _ = make_oauth_provider(storage)
+    persisted = {}
+
+    async def capture_tokens(tokens):
+        persisted["tokens"] = tokens
+        persisted["refresh_token_expires_in"] = (
+            storage._pending_refresh_token_expires_in
+        )
+
+    monkeypatch.setattr(storage, "set_tokens", capture_tokens)
+    response = httpx2.Response(
+        200,
+        request=httpx2.Request("POST", mcp_client.GITHUB_OAUTH_TOKEN_URL),
+        headers={"content-type": "application/json"},
+        content=(
+            b'{"access_token":"new-access-token",'
+            b'"refresh_token":"rotated-refresh-token",'
+            b'"expires_in":3600,"refresh_token_expires_in":7200,'
+            b'"token_type":"Bearer"}'
+        ),
+    )
+
+    succeeded = await provider._handle_refresh_response(response)
+
+    assert succeeded
+    assert persisted["tokens"].access_token == "new-access-token"
+    assert persisted["tokens"].refresh_token == "rotated-refresh-token"
+    assert persisted["refresh_token_expires_in"] == 7200
+    assert storage._pending_refresh_token_expires_in is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_not_found_does_not_assume_refresh_token_is_invalid(caplog):
+    provider, storage = make_oauth_provider()
+    response = httpx2.Response(
+        404,
+        request=httpx2.Request("POST", mcp_client.GITHUB_OAUTH_TOKEN_URL),
+        content=b"Not Found",
+    )
+
+    succeeded = await provider._handle_refresh_response(response)
+
+    assert not succeeded
+    storage.mark_reauthorization_required.assert_not_awaited()
+    assert any(
+        record.http_status == 404
+        for record in caplog.records
+        if hasattr(record, "http_status")
+    )
+
+
+@pytest.mark.asyncio
+async def test_github_refresh_lock_serializes_sessions_for_one_integration():
+    integration_id = uuid4()
+    redis_lock = asyncio.Lock()
+    lock_names = []
+
+    class FakeRedis:
+        def lock(self, name, *, timeout, blocking_timeout):
+            lock_names.append((name, timeout, blocking_timeout))
+            return redis_lock
+
+    active_sessions = 0
+    max_active_sessions = 0
+
+    async def work():
+        nonlocal active_sessions, max_active_sessions
+        async with mcp_client._github_integration_lock(integration_id, FakeRedis()):
+            active_sessions += 1
+            max_active_sessions = max(max_active_sessions, active_sessions)
+            await asyncio.sleep(0)
+            active_sessions -= 1
+
+    await asyncio.gather(work(), work())
+
+    assert max_active_sessions == 1
+    assert lock_names == [
+        (f"agentos:github-oauth-refresh:{integration_id}", 180, 120),
+        (f"agentos:github-oauth-refresh:{integration_id}", 180, 120),
+    ]

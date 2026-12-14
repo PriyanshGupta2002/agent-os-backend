@@ -4,12 +4,14 @@ from collections.abc import Awaitable, Callable
 import httpx2
 from langchain_core.tools import StructuredTool
 from pydantic import create_model
+from redis.asyncio import Redis
 
 from modules.integrations.mcp_client import (
     execute_tool,
     execute_github_tool,
 )
 import logging
+from modules.integrations.diagnostics import log_integration_operation
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +20,7 @@ def convert_mcp_tool(
     mcp_tool: Any,
     resolve_connection: Callable[[], Awaitable[dict]],
     provider: str | None = None,
+    redis: Redis | None = None,
 ) -> StructuredTool:
 
     input_schema = mcp_tool.input_schema
@@ -38,15 +41,36 @@ def convert_mcp_tool(
             key: value for key, value in arguments.items() if value is not None
         }
         integration = await resolve_connection()
+        log_integration_operation(
+            logger,
+            operation="integration.tool.execute",
+            provider=integration["provider"],
+            integration_id=(
+                str(integration["id"]) if integration.get("id") is not None else None
+            ),
+            tool_name=mcp_tool.name,
+            mcp_discovery=False,
+            tool_execution=True,
+            outcome="started",
+        )
 
         try:
             if integration["provider"] == "github":
-                result = await execute_github_tool(
-                    user_id=integration["user_id"],
-                    integration_id=integration["id"],
-                    tool_name=mcp_tool.name,
-                    arguments=arguments,
-                )
+                if redis is None:
+                    result = await execute_github_tool(
+                        user_id=integration["user_id"],
+                        integration_id=integration["id"],
+                        tool_name=mcp_tool.name,
+                        arguments=arguments,
+                    )
+                else:
+                    result = await execute_github_tool(
+                        user_id=integration["user_id"],
+                        integration_id=integration["id"],
+                        tool_name=mcp_tool.name,
+                        arguments=arguments,
+                        redis=redis,
+                    )
             else:
                 result = await execute_tool(
                     server_url=integration["server_url"],

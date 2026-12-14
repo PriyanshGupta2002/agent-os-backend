@@ -1,6 +1,14 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Query
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    status,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
@@ -19,6 +27,7 @@ from modules.integrations.service import (
     delete_user_integration,
     create_pending_github_connection,
     complete_github_mcp_oauth,
+    prepare_github_reconnect,
 )
 from modules.integrations.oauth_service import (
     get_mcp_oauth_attempt,
@@ -55,6 +64,7 @@ async def get_integrations(
 )
 async def create_integration(
     data: IntegrationCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -63,6 +73,7 @@ async def create_integration(
             db=db,
             user_id=current_user.id,
             data=data.model_dump(),
+            redis=request.app.state.redis,
         )
 
         return integration
@@ -100,6 +111,7 @@ async def get_integration(
 @router.get("/{integration_id}/tools")
 async def get_integration_tools(
     integration_id: UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -108,6 +120,7 @@ async def get_integration_tools(
             db=db,
             user_id=current_user.id,
             connection_id=integration_id,
+            redis=request.app.state.redis,
         )
 
         return {
@@ -135,6 +148,7 @@ async def get_integration_tools(
 )
 async def delete_integration(
     integration_id: UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -143,6 +157,7 @@ async def delete_integration(
             db=db,
             user_id=current_user.id,
             connection_id=integration_id,
+            redis=request.app.state.redis,
         )
 
     except ValueError as exc:
@@ -187,6 +202,7 @@ async def get_oauth_attempt(
 )
 async def start_github_oauth(
     background_tasks: BackgroundTasks,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -209,6 +225,7 @@ async def start_github_oauth(
             user_id=current_user.id,
             integration_id=connection.id,
             attempt_id=attempt_id,
+            redis=request.app.state.redis,
         )
 
         return {
@@ -220,6 +237,47 @@ async def start_github_oauth(
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    "/{integration_id}/github/reconnect",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def reconnect_github(
+    integration_id: UUID,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        connection = await prepare_github_reconnect(
+            db=db,
+            user_id=current_user.id,
+            integration_id=integration_id,
+            redis=request.app.state.redis,
+        )
+        attempt_id = await create_mcp_oauth_attempt(
+            user_id=current_user.id,
+            integration_id=connection.id,
+        )
+        background_tasks.add_task(
+            complete_github_mcp_oauth,
+            user_id=current_user.id,
+            integration_id=connection.id,
+            attempt_id=attempt_id,
+            redis=request.app.state.redis,
+        )
+        return {
+            "integration_id": str(connection.id),
+            "attempt_id": str(attempt_id),
+            "status": "pending",
+        }
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
 

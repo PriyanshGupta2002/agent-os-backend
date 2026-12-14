@@ -70,6 +70,7 @@ async def start_run(
             thread_id=str(thread_id),
             input_data=payload.params.input,
             user_id=current_user.id,
+            request_id=request.headers.get("x-request-id"),
         )
     except ValueError as exc:
         raise HTTPException(

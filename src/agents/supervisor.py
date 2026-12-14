@@ -1,5 +1,3 @@
-import os
-
 from dotenv import load_dotenv
 from langchain_openrouter import ChatOpenRouter
 from deepagents import create_deep_agent
@@ -9,11 +7,13 @@ from typing import Any
 
 load_dotenv()
 
+
 # 1. Initialize LLM
 model = ChatOpenRouter(
     model="google/gemini-3.8-flash",
     temperature=0,
 )
+
 
 # 2. Define Research Subagent
 researcher = {
@@ -34,11 +34,12 @@ researcher = {
     """,
 }
 
+
 # 3. Define Email Subagent
 email_writer = {
     "name": "email-writer",
     "description": (
-        "Write professional emails, " "business communication and follow-ups."
+        "Write professional emails, business communication " "and follow-ups."
     ),
     "system_prompt": """
     You are a professional email writing specialist.
@@ -54,33 +55,48 @@ email_writer = {
 }
 
 
+# 4. Create Deep Agent
 def create_agent(
     checkpointer,
     tools: Sequence[BaseTool | Any] | None = None,
 ):
-    # 4. Create Deep Agent
     agent = create_deep_agent(
         model=model,
         name="agentos-supervisor",
         system_prompt="""
         You are AgentOS, an intelligent AI assistant.
 
-        You have access to specialized subagents.
+        You have access to specialized subagents and
+        dynamically available integration tools.
 
-        Use the researcher for research tasks.
-        Use the email-writer for email writing tasks.
+        GENERAL BEHAVIOR:
+        - Respond directly to greetings and simple conversational
+          messages.
+        - Do not invoke external tools unless the user's task
+          actually requires them.
+        - Never use an integration tool unnecessarily.
 
-        For complex tasks:
-        - Break the task into smaller steps.
-        - Delegate work when appropriate.
-        - Review the results returned by subagents.
-        - Provide a final response to the user.
+        SUBAGENT DELEGATION:
+        - Use the researcher for research tasks.
+        - Use the email-writer for email drafting tasks.
+        - For complex tasks, break the work into smaller steps.
+        - Delegate when appropriate.
+        - Review subagent results before responding.
+
+        INTEGRATION TOOLS:
+        - Use connected MCP tools only when relevant to the request.
+        - Never claim a tool was executed unless it was actually called.
+        - If an integration fails, explain the issue without
+          unnecessarily failing the entire conversation.
+
+        Always provide a clear and useful final response.
         """,
         subagents=[
             researcher,
             email_writer,
         ],
-        tools=tools,
+        tools=list(tools or []),
         checkpointer=checkpointer,
     )
+
     return agent

@@ -1,6 +1,8 @@
 import asyncio
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
+import logging
+from redis.asyncio import Redis
 
 from modules.runs.manager import RunManager
 from modules.agent_protocol.redis_broker import RedisEventBroker
@@ -25,6 +27,13 @@ from modules.chat.services import save_message
 from agents.supervisor import create_agent
 from modules.integrations.service import build_user_integration_tools
 from db.session import AsyncSessionLocal
+from modules.integrations.diagnostics import (
+    log_integration_operation,
+    reset_integration_request_context,
+    set_integration_request_context,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class AgentProtocolService:
@@ -34,17 +43,20 @@ class AgentProtocolService:
         run_manager: RunManager,
         event_broker: RedisEventBroker,
         checkpointer: Any = None,
+        redis: Redis | None = None,
     ):
         self.agent = agent
         self.run_manager = run_manager
         self.event_broker = event_broker
         self.checkpointer = checkpointer
+        self.redis = redis
 
     async def start_run(
         self,
         thread_id: str,
         input_data: dict[str, Any],
         user_id: UUID,
+        request_id: str | None = None,
     ) -> UUID:
         messages = input_data.get("messages", [])
 
@@ -67,6 +79,7 @@ class AgentProtocolService:
                 thread_id,
                 message,
                 user_id,
+                request_id or str(uuid4()),
             ),
         )
 
@@ -78,14 +91,48 @@ class AgentProtocolService:
         thread_id: str,
         message: str,
         user_id: UUID,
+        request_id: str | None = None,
     ):
+        diagnostic_context = set_integration_request_context(
+            request_id or str(run_id),
+            thread_id,
+        )
 
         try:
 
             async with AsyncSessionLocal() as db:
-                tools = await build_user_integration_tools(
-                    db=db,
-                    user_id=user_id,
+                log_integration_operation(
+                    logger,
+                    operation="agent.integration_tools.build",
+                    provider="all",
+                    mcp_discovery=False,
+                    tool_execution=False,
+                    outcome="started",
+                )
+                try:
+                    tools = await build_user_integration_tools(
+                        db=db,
+                        user_id=user_id,
+                        redis=self.redis,
+                    )
+                except Exception as exc:
+                    log_integration_operation(
+                        logger,
+                        operation="agent.integration_tools.build",
+                        provider="all",
+                        mcp_discovery=False,
+                        tool_execution=False,
+                        outcome="failed",
+                        error_type=type(exc).__name__,
+                    )
+                    raise
+                log_integration_operation(
+                    logger,
+                    operation="agent.integration_tools.build",
+                    provider="all",
+                    mcp_discovery=False,
+                    tool_execution=False,
+                    outcome="succeeded",
                 )
 
                 await save_message(
@@ -100,6 +147,14 @@ class AgentProtocolService:
             agent = create_agent(
                 checkpointer=self.checkpointer,
                 tools=tools,
+            )
+            log_integration_operation(
+                logger,
+                operation="agent.create",
+                provider="all",
+                mcp_discovery=False,
+                tool_execution=False,
+                outcome="succeeded",
             )
 
             # Start assistant message
@@ -210,6 +265,8 @@ class AgentProtocolService:
                 str(run_id),
             )
             raise
+        finally:
+            reset_integration_request_context(diagnostic_context)
 
     async def cancel_run(self, thread_id: str, run_id: UUID):
         run = await self.run_manager.get_run(run_id)

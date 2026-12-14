@@ -1,10 +1,56 @@
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 from unittest.mock import AsyncMock, Mock
 
+from mcp.types import Tool
+from mcp.shared.auth import OAuthToken
 import pytest
 
 from modules.integrations import service
+from modules.integrations import tool_cache
+
+
+class FakeRedis:
+    def __init__(self):
+        self.values = {}
+        self.expires_at = {}
+
+    async def get(self, key):
+        if self.expires_at.get(key, 0) <= monotonic():
+            self.values.pop(key, None)
+            self.expires_at.pop(key, None)
+            return None
+        return self.values.get(key)
+
+    async def set(self, key, value, ex):
+        self.values[key] = value
+        self.expires_at[key] = monotonic() + ex
+
+    async def delete(self, key):
+        existed = key in self.values
+        self.values.pop(key, None)
+        self.expires_at.pop(key, None)
+        return int(existed)
+
+    def expire_all(self):
+        for key in self.values:
+            self.expires_at[key] = 0
+
+
+def github_tool(name="list_repositories"):
+    return Tool(
+        name=name,
+        description="List repositories for the authenticated user",
+        inputSchema={
+            "type": "object",
+            "properties": {"owner": {"type": "string"}},
+            "required": ["owner"],
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -91,6 +137,7 @@ async def test_discover_user_integration_tools(monkeypatch):
     connection_id = uuid4()
 
     integration = {
+        "id": connection_id,
         "provider": "gmail",
         "server_url": "https://example.com/mcp",
         "access_token": "test-token",
@@ -241,6 +288,398 @@ async def test_build_user_integration_tools(monkeypatch):
         "search_emails",
         "send_email",
     ]
+
+
+@pytest.mark.asyncio
+async def test_first_discovery_connects_to_github_and_caches_tool_metadata(
+    monkeypatch,
+):
+    user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+    mcp_tool = github_tool()
+    monkeypatch.setattr(
+        service,
+        "get_user_integrations",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": integration_id,
+                    "provider": "github",
+                    "server_url": "https://github.com/mcp",
+                }
+            ]
+        ),
+    )
+    discover = AsyncMock(return_value=[mcp_tool])
+    monkeypatch.setattr(service, "discover_github_tools", discover)
+
+    tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+
+    assert [tool.name for tool in tools] == ["list_repositories"]
+    assert tools[0].description == mcp_tool.description
+    assert "owner" in tools[0].args_schema.model_fields
+    discover.assert_awaited_once_with(
+        user_id=user_id,
+        integration_id=integration_id,
+        redis=redis,
+    )
+
+    cache_value = next(iter(redis.values.values()))
+    assert json.loads(cache_value) == [
+        {
+            "name": mcp_tool.name,
+            "description": mcp_tool.description,
+            "inputSchema": mcp_tool.input_schema,
+        }
+    ]
+    assert "access_token" not in cache_value
+    assert tool_cache.TOOL_CACHE_TTL_SECONDS == 15 * 60
+
+
+@pytest.mark.asyncio
+async def test_second_agent_construction_uses_cached_github_definitions(
+    monkeypatch,
+):
+    user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+    monkeypatch.setattr(
+        service,
+        "get_user_integrations",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": integration_id,
+                    "provider": "github",
+                    "server_url": "https://github.com/mcp",
+                }
+            ]
+        ),
+    )
+    discover = AsyncMock(return_value=[github_tool()])
+    monkeypatch.setattr(service, "discover_github_tools", discover)
+
+    first_tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+    second_tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+
+    assert [tool.name for tool in first_tools] == ["list_repositories"]
+    assert [tool.name for tool in second_tools] == ["list_repositories"]
+    discover.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_github_tool_cache_is_scoped_to_user_id(
+    monkeypatch,
+):
+    user_id = uuid4()
+    other_user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+
+    async def get_integrations(**kwargs):
+        return [
+            {
+                "id": integration_id,
+                "user_id": kwargs["user_id"],
+                "provider": "github",
+                "server_url": "https://github.com/mcp",
+            }
+        ]
+
+    monkeypatch.setattr(
+        service,
+        "get_user_integrations",
+        AsyncMock(side_effect=get_integrations),
+    )
+    discover = AsyncMock(return_value=[github_tool()])
+    monkeypatch.setattr(service, "discover_github_tools", discover)
+
+    first_tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+    other_user_tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=other_user_id,
+        redis=redis,
+    )
+
+    assert [tool.name for tool in first_tools] == ["list_repositories"]
+    assert [tool.name for tool in other_user_tools] == ["list_repositories"]
+    assert discover.await_count == 2
+    assert len(redis.values) == 2
+    assert len(set(redis.values)) == 2
+
+
+@pytest.mark.asyncio
+async def test_expired_github_tool_cache_triggers_fresh_discovery(monkeypatch):
+    user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+    monkeypatch.setattr(
+        service,
+        "get_user_integrations",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": integration_id,
+                    "provider": "github",
+                    "server_url": "https://github.com/mcp",
+                }
+            ]
+        ),
+    )
+    discover = AsyncMock(return_value=[github_tool()])
+    monkeypatch.setattr(service, "discover_github_tools", discover)
+
+    await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+    redis.expire_all()
+    await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+    assert discover.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_github_discovery_does_not_break_other_integrations(
+    monkeypatch,
+    caplog,
+):
+    user_id = uuid4()
+    github_id = uuid4()
+    gmail_id = uuid4()
+    monkeypatch.setattr(
+        service,
+        "get_user_integrations",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": github_id,
+                    "provider": "github",
+                    "server_url": "https://github.com/mcp",
+                },
+                {
+                    "id": gmail_id,
+                    "provider": "gmail",
+                    "server_url": "https://gmail.com/mcp",
+                    "access_token": "fresh-gmail-token",
+                },
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        service,
+        "discover_github_tools",
+        AsyncMock(side_effect=RuntimeError("OAuth refresh failed")),
+    )
+    gmail_tool = SimpleNamespace(
+        name="search_emails",
+        description="Search email",
+        input_schema={"type": "object", "properties": {}, "required": []},
+    )
+    discover_other = AsyncMock(return_value=[gmail_tool])
+    monkeypatch.setattr(
+        service,
+        "discover_tools",
+        discover_other,
+    )
+
+    tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=FakeRedis(),
+    )
+
+    assert [tool.name for tool in tools] == ["search_emails"]
+    assert discover_other.awaited_once
+    failure_logs = [
+        record
+        for record in caplog.records
+        if getattr(record, "outcome", None) == "failed"
+        and getattr(record, "operation", None) == "integration.tools.discover"
+    ]
+    assert len(failure_logs) == 1
+    assert failure_logs[0].integration_provider == "github"
+    assert failure_logs[0].integration_id == str(github_id)
+
+
+@pytest.mark.asyncio
+async def test_cached_tool_execution_uses_fresh_credentials_and_checks_status(
+    monkeypatch,
+):
+    user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+    monkeypatch.setattr(
+        service,
+        "get_user_integrations",
+        AsyncMock(
+            return_value=[
+                {
+                    "id": integration_id,
+                    "provider": "gmail",
+                    "server_url": "https://gmail.com/mcp",
+                    "access_token": "old-token",
+                }
+            ]
+        ),
+    )
+    discover = AsyncMock(return_value=[github_tool()])
+    monkeypatch.setattr(service, "discover_tools", discover)
+
+    current_connection = {
+        "id": integration_id,
+        "user_id": user_id,
+        "provider": "gmail",
+        "status": "connected",
+        "server_url": "https://gmail.com/mcp",
+        "access_token": "fresh-token",
+    }
+    get_connection = AsyncMock(return_value=current_connection)
+    monkeypatch.setattr(service, "get_user_integration", get_connection)
+
+    class FakeSessionContext:
+        async def __aenter__(self):
+            return SimpleNamespace()
+
+        async def __aexit__(self, *_):
+            return None
+
+    monkeypatch.setattr(service, "AsyncSessionLocal", FakeSessionContext)
+    execute = AsyncMock(
+        return_value=SimpleNamespace(
+            is_error=False,
+            structured_content={"ok": True},
+            content=[],
+        )
+    )
+    monkeypatch.setattr("modules.integrations.tool_factory.execute_tool", execute)
+
+    await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+    cached_tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        redis=redis,
+    )
+
+    result = await cached_tools[0].ainvoke({"owner": "example"})
+    assert result == {"ok": True}
+    discover.assert_awaited_once()
+    execute.assert_awaited_once_with(
+        server_url="https://gmail.com/mcp",
+        tool_name="list_repositories",
+        arguments={"owner": "example"},
+        access_token="fresh-token",
+    )
+
+    get_connection.side_effect = ValueError("Integration is not connected")
+    with pytest.raises(ValueError, match="Integration is not connected"):
+        await cached_tools[0].ainvoke({"owner": "example"})
+    execute.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_manual_tool_refresh_replaces_cached_definitions(monkeypatch):
+    user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+    await tool_cache.cache_tool_definitions(
+        redis,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+        tools=[github_tool("old_tool")],
+    )
+    monkeypatch.setattr(
+        service,
+        "get_user_integration",
+        AsyncMock(
+            return_value={
+                "id": integration_id,
+                "user_id": user_id,
+                "provider": "github",
+                "status": "connected",
+                "server_url": "https://github.com/mcp",
+            }
+        ),
+    )
+    discover = AsyncMock(return_value=[github_tool("new_tool")])
+    monkeypatch.setattr(service, "discover_github_tools", discover)
+
+    tools = await service.discover_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=user_id,
+        connection_id=integration_id,
+        redis=redis,
+    )
+    cached = await tool_cache.get_cached_tool_definitions(
+        redis,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
+
+    assert [tool.name for tool in tools] == ["new_tool"]
+    assert [tool.name for tool in cached] == ["new_tool"]
+    discover.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_deleting_integration_invalidates_tool_cache():
+    user_id = uuid4()
+    integration_id = uuid4()
+    redis = FakeRedis()
+    connection = SimpleNamespace(provider="github")
+    db = SimpleNamespace(
+        execute=AsyncMock(
+            return_value=SimpleNamespace(
+                scalar_one_or_none=lambda: connection,
+            )
+        ),
+        delete=AsyncMock(),
+        commit=AsyncMock(),
+    )
+    await tool_cache.cache_tool_definitions(
+        redis,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+        tools=[github_tool()],
+    )
+
+    await service.delete_user_integration(
+        db=db,
+        user_id=user_id,
+        connection_id=integration_id,
+        redis=redis,
+    )
+
+    assert redis.values == {}
+    db.delete.assert_awaited_once_with(connection)
 
 
 @pytest.mark.asyncio
@@ -687,9 +1126,56 @@ async def test_delete_user_integration_rejects_other_users_connection():
 
 
 @pytest.mark.asyncio
-async def test_build_user_integration_tools_propagates_discovery_failure(
-    monkeypatch,
-):
+async def test_prepare_github_reconnect_clears_credentials_and_invalidates_cache():
+    user_id = uuid4()
+    integration_id = uuid4()
+    connection = SimpleNamespace(
+        id=integration_id,
+        user_id=user_id,
+        provider="github",
+        status="connected",
+        credentials_encrypted="encrypted-access",
+        refresh_token_encrypted="encrypted-refresh",
+        access_token_expires_at=datetime.now(timezone.utc),
+        refresh_token_expires_at=datetime.now(timezone.utc),
+        scopes="read:user",
+    )
+    db = SimpleNamespace(
+        execute=AsyncMock(
+            return_value=SimpleNamespace(scalar_one_or_none=lambda: connection)
+        ),
+        commit=AsyncMock(),
+        refresh=AsyncMock(),
+    )
+    redis = FakeRedis()
+    await tool_cache.cache_tool_definitions(
+        redis,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+        tools=[github_tool()],
+    )
+
+    result = await service.prepare_github_reconnect(
+        db=db,
+        user_id=user_id,
+        integration_id=integration_id,
+        redis=redis,
+    )
+
+    assert result is connection
+    assert connection.status == "reauthorization_required"
+    assert connection.credentials_encrypted is None
+    assert connection.refresh_token_encrypted is None
+    assert connection.access_token_expires_at is None
+    assert connection.refresh_token_expires_at is None
+    assert connection.scopes is None
+    assert redis.values == {}
+    db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_build_user_integration_tools_isolates_discovery_failure(monkeypatch):
     monkeypatch.setattr(
         service,
         "get_user_integrations",
@@ -711,8 +1197,161 @@ async def test_build_user_integration_tools_propagates_discovery_failure(
         AsyncMock(side_effect=RuntimeError("MCP unavailable")),
     )
 
-    with pytest.raises(RuntimeError, match="MCP unavailable"):
-        await service.build_user_integration_tools(
-            db=SimpleNamespace(),
-            user_id=uuid4(),
+    tools = await service.build_user_integration_tools(
+        db=SimpleNamespace(),
+        user_id=uuid4(),
+    )
+
+    assert tools == []
+
+
+class OAuthCompletionDB:
+    def __init__(self, results):
+        self.results = list(results)
+        self.statements = []
+        self.commit = AsyncMock()
+        self.rollback = AsyncMock()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+    async def execute(self, statement):
+        self.statements.append(statement)
+        if self.results:
+            return self.results.pop(0)
+        return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+
+def scalar_result(value):
+    return SimpleNamespace(scalar_one_or_none=lambda: value)
+
+
+def compiled_params(statement):
+    return statement.compile().params
+
+
+@pytest.mark.asyncio
+async def test_github_oauth_completion_verifies_and_persists_identity(monkeypatch):
+    user_id = uuid4()
+    integration_id = uuid4()
+    attempt_id = uuid4()
+    connection = SimpleNamespace(provider_account_id="42")
+    claim_db = OAuthCompletionDB(
+        [scalar_result(connection), scalar_result(attempt_id)]
+    )
+    finish_db = OAuthCompletionDB(
+        [scalar_result(integration_id), scalar_result(None)]
+    )
+    sessions = iter([claim_db, finish_db])
+    monkeypatch.setattr(service, "AsyncSessionLocal", lambda: next(sessions))
+
+    class FakeStorage:
+        def __init__(self, **kwargs):
+            pass
+
+        async def get_tokens(self):
+            return OAuthToken(
+                access_token="fresh-access-token",
+                refresh_token="fresh-refresh-token",
+                token_type="Bearer",
+            )
+
+    monkeypatch.setattr(service, "DatabaseOAuthTokenStorage", FakeStorage)
+    monkeypatch.setattr(
+        service,
+        "get_github_user",
+        AsyncMock(
+            return_value={
+                "github_id": 42,
+                "github_login": "octocat",
+                "avatar_url": "https://example.com/avatar.png",
+            }
+        ),
+    )
+
+    class FakeSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[github_tool()])
+
+    @asynccontextmanager
+    async def fake_mcp_session(**kwargs):
+        yield FakeSession()
+
+    monkeypatch.setattr(service, "create_github_mcp_session", fake_mcp_session)
+
+    await service.complete_github_mcp_oauth(
+        user_id=user_id,
+        integration_id=integration_id,
+        attempt_id=attempt_id,
+    )
+
+    connection_update = finish_db.statements[0]
+    params = compiled_params(connection_update)
+    assert params["status"] == "connected"
+    assert params["provider_account_id"] == "42"
+    assert params["provider_account_login"] == "octocat"
+    assert params["provider_avatar_url"] == "https://example.com/avatar.png"
+    assert claim_db.commit.await_count == 1
+    assert finish_db.commit.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_github_reconnect_rejects_a_different_authenticated_account(
+    monkeypatch,
+):
+    user_id = uuid4()
+    integration_id = uuid4()
+    attempt_id = uuid4()
+    connection = SimpleNamespace(provider_account_id="42")
+    claim_db = OAuthCompletionDB(
+        [scalar_result(connection), scalar_result(attempt_id)]
+    )
+    failure_db = OAuthCompletionDB([])
+    sessions = iter([claim_db, failure_db])
+    monkeypatch.setattr(service, "AsyncSessionLocal", lambda: next(sessions))
+
+    class FakeStorage:
+        def __init__(self, **kwargs):
+            pass
+
+        async def get_tokens(self):
+            return OAuthToken(access_token="fresh-access-token", token_type="Bearer")
+
+    monkeypatch.setattr(service, "DatabaseOAuthTokenStorage", FakeStorage)
+    monkeypatch.setattr(
+        service,
+        "get_github_user",
+        AsyncMock(
+            return_value={
+                "github_id": 99,
+                "github_login": "different-user",
+                "avatar_url": None,
+            }
+        ),
+    )
+
+    class FakeSession:
+        async def list_tools(self):
+            return SimpleNamespace(tools=[github_tool()])
+
+    @asynccontextmanager
+    async def fake_mcp_session(**kwargs):
+        yield FakeSession()
+
+    monkeypatch.setattr(service, "create_github_mcp_session", fake_mcp_session)
+
+    with pytest.raises(RuntimeError, match="verification failed"):
+        await service.complete_github_mcp_oauth(
+            user_id=user_id,
+            integration_id=integration_id,
+            attempt_id=attempt_id,
         )
+
+    integration_failure_params = compiled_params(failure_db.statements[0])
+    attempt_failure_params = compiled_params(failure_db.statements[1])
+    assert integration_failure_params["status"] == "reauthorization_required"
+    assert attempt_failure_params["callback_error"] == "github_account_mismatch"
+    assert failure_db.commit.await_count == 1

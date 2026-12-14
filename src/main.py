@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI):
                 app.state.run_manager,
                 app.state.event_broker,
                 checkpointer=checkpointer,
+                redis=redis_client,
             )
 
             yield

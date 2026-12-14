@@ -137,6 +137,12 @@ async def test_execute_publishes_protocol_events(
     monkeypatch,
     mock_message_persistence,
 ):
+    build_tools = AsyncMock(return_value=[])
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.build_user_integration_tools",
+        build_tools,
+    )
+
     async def fake_stream_chat(agent, message, thread_id):
         yield {
             "type": "activity",
@@ -161,21 +167,28 @@ async def test_execute_publishes_protocol_events(
     )
 
     broker = FakeEventBroker()
+    redis_client = object()
     service = AgentProtocolService(
         agent=object(),
         run_manager=object(),
         event_broker=broker,
+        redis=redis_client,
     )
 
     run_id = uuid4()
     thread_id = str(uuid4())
+    user_id = uuid4()
 
     await service._execute(
         run_id=run_id,
         thread_id=thread_id,
         message="Say hello",
-        user_id=uuid4(),
+        user_id=user_id,
     )
+
+    build_tools.assert_awaited_once()
+    assert build_tools.await_args.kwargs["user_id"] == user_id
+    assert build_tools.await_args.kwargs["redis"] is redis_client
 
     # Verify user and assistant message persistence.
     assert mock_message_persistence.await_count == 2

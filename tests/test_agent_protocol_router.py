@@ -65,6 +65,7 @@ async def test_start_run_success(client, test_app, monkeypatch):
 
     response = await client.post(
         f"/api/v1/agent-protocol/threads/{thread_id}/runs",
+        headers={"x-request-id": "test-request-42"},
         json={
             "id": 1,
             "method": "run.start",
@@ -86,6 +87,7 @@ async def test_start_run_success(client, test_app, monkeypatch):
         thread_id=str(thread_id),
         input_data={"messages": [{"role": "user", "content": "Hello AgentOS"}]},
         user_id=user.id,
+        request_id="test-request-42",
     )
 
 

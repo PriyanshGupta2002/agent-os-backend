@@ -224,8 +224,11 @@ async def create_mcp_oauth_attempt(
 
         connection = result.scalar_one_or_none()
 
-        if connection is None or connection.status != "pending":
-            raise ValueError("Pending GitHub integration not found")
+        if connection is None or connection.status not in {
+            "pending",
+            "reauthorization_required",
+        }:
+            raise ValueError("GitHub integration is not awaiting authorization")
 
         # Reuse an unexpired attempt that is still waiting for callback,
         # or whose callback has been consumed but OAuth verification is running.
@@ -449,7 +452,11 @@ async def get_mcp_oauth_attempt(
         error = None
     elif attempt.callback_error:
         current_status = "failed"
-        error = "GitHub authorization or connection verification failed"
+        error = (
+            "The GitHub account does not match the previously connected account"
+            if attempt.callback_error == "github_account_mismatch"
+            else "GitHub authorization or connection verification failed"
+        )
     elif attempt.expires_at <= now:
         current_status = "expired"
         error = "GitHub OAuth attempt expired"

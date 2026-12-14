@@ -1,5 +1,8 @@
+import logging
 from uuid import UUID
 
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select, update
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,11 +15,170 @@ from modules.integrations.mcp_client import (
     GITHUB_MCP_SERVER_URL,
     create_github_mcp_session,
 )
+from modules.integrations.oauth_storage import DatabaseOAuthTokenStorage
+from modules.integrations.oauth_service import get_github_user
 from modules.integrations.tool_factory import convert_mcp_tool
 from core.encryption import encrypt_credentials
 from db.session import AsyncSessionLocal
 from modules.integrations.url_validator import validate_mcp_server_url
 from sqlalchemy.exc import IntegrityError
+from modules.integrations.diagnostics import log_integration_operation
+from modules.integrations.tool_cache import (
+    cache_tool_definitions,
+    get_cached_tool_definitions,
+    invalidate_tool_definitions,
+)
+
+logger = logging.getLogger(__name__)
+
+
+async def invalidate_user_integration_tool_cache(
+    redis: Redis | None,
+    *,
+    user_id: UUID,
+    integration_id: UUID,
+    provider: str,
+) -> None:
+    if redis is None:
+        return
+
+    try:
+        await invalidate_tool_definitions(
+            redis,
+            user_id=user_id,
+            integration_id=integration_id,
+            provider=provider,
+        )
+    except RedisError as exc:
+        log_integration_operation(
+            logger,
+            operation="integration.tools.cache_invalidate",
+            provider=provider,
+            integration_id=str(integration_id),
+            mcp_discovery=False,
+            tool_execution=False,
+            outcome="failed",
+            error_type=type(exc).__name__,
+            level=logging.WARNING,
+        )
+
+
+async def _discover_integration_tools(
+    *,
+    redis: Redis | None,
+    user_id: UUID,
+    integration: dict,
+    force_refresh: bool = False,
+):
+    integration_id = integration["id"]
+    provider = integration["provider"]
+
+    if redis is not None and not force_refresh:
+        try:
+            cached_tools = await get_cached_tool_definitions(
+                redis,
+                user_id=user_id,
+                integration_id=integration_id,
+                provider=provider,
+            )
+        except RedisError as exc:
+            log_integration_operation(
+                logger,
+                operation="integration.tools.cache_read",
+                provider=provider,
+                integration_id=str(integration_id),
+                mcp_discovery=False,
+                tool_execution=False,
+                outcome="failed",
+                error_type=type(exc).__name__,
+                level=logging.WARNING,
+            )
+        else:
+            if cached_tools is not None:
+                log_integration_operation(
+                    logger,
+                    operation="integration.tools.cache_read",
+                    provider=provider,
+                    integration_id=str(integration_id),
+                    mcp_discovery=False,
+                    tool_execution=False,
+                    outcome="hit",
+                )
+                return cached_tools
+
+    log_integration_operation(
+        logger,
+        operation="integration.tools.discover",
+        provider=provider,
+        integration_id=str(integration_id),
+        mcp_discovery=True,
+        tool_execution=False,
+        outcome="started",
+    )
+    try:
+        if provider == "github":
+            if redis is None:
+                tools = await discover_github_tools(
+                    user_id=user_id,
+                    integration_id=integration_id,
+                )
+            else:
+                tools = await discover_github_tools(
+                    user_id=user_id,
+                    integration_id=integration_id,
+                    redis=redis,
+                )
+        else:
+            tools = await discover_tools(
+                server_url=integration["server_url"],
+                access_token=integration["access_token"],
+            )
+    except Exception as exc:
+        log_integration_operation(
+            logger,
+            operation="integration.tools.discover",
+            provider=provider,
+            integration_id=str(integration_id),
+            mcp_discovery=True,
+            tool_execution=False,
+            outcome="failed",
+            error_type=type(exc).__name__,
+            level=logging.WARNING,
+        )
+        raise
+
+    log_integration_operation(
+        logger,
+        operation="integration.tools.discover",
+        provider=provider,
+        integration_id=str(integration_id),
+        mcp_discovery=True,
+        tool_execution=False,
+        outcome="succeeded",
+    )
+    if redis is not None:
+        try:
+            await cache_tool_definitions(
+                redis,
+                user_id=user_id,
+                integration_id=integration_id,
+                provider=provider,
+                tools=tools,
+            )
+        except Exception as exc:
+            log_integration_operation(
+                logger,
+                operation="integration.tools.cache_write",
+                provider=provider,
+                integration_id=str(integration_id),
+                mcp_discovery=False,
+                tool_execution=False,
+                outcome="failed",
+                error_type=type(exc).__name__,
+                level=logging.WARNING,
+            )
+
+    return tools
 
 
 async def get_user_integration(
@@ -60,6 +222,7 @@ async def discover_user_integration_tools(
     db: AsyncSession,
     user_id: UUID,
     connection_id: UUID,
+    redis: Redis | None = None,
 ):
     integration = await get_user_integration(
         db=db,
@@ -67,21 +230,25 @@ async def discover_user_integration_tools(
         connection_id=connection_id,
     )
 
-    if integration["provider"] == "github":
-        return await discover_github_tools(
-            user_id=user_id,
-            integration_id=integration["id"],
-        )
+    await invalidate_user_integration_tool_cache(
+        redis,
+        user_id=user_id,
+        integration_id=integration["id"],
+        provider=integration["provider"],
+    )
 
-    return await discover_tools(
-        server_url=integration["server_url"],
-        access_token=integration["access_token"],
+    return await _discover_integration_tools(
+        redis=redis,
+        user_id=user_id,
+        integration=integration,
+        force_refresh=True,
     )
 
 
 async def build_user_integration_tools(
     db: AsyncSession,
     user_id: UUID,
+    redis: Redis | None = None,
 ):
     integrations = await get_user_integrations(
         db=db,
@@ -89,18 +256,25 @@ async def build_user_integration_tools(
     )
 
     all_tools = []
-
     for integration in integrations:
-        if integration["provider"] == "github":
-            mcp_tools = await discover_github_tools(
+        try:
+            mcp_tools = await _discover_integration_tools(
+                redis=redis,
                 user_id=user_id,
-                integration_id=integration["id"],
+                integration=integration,
             )
-        else:
-            mcp_tools = await discover_tools(
-                server_url=integration["server_url"],
-                access_token=integration["access_token"],
-            )
+        except Exception:
+            continue
+
+        log_integration_operation(
+            logger,
+            operation="agent.integration_tools.provider",
+            provider=integration["provider"],
+            integration_id=str(integration["id"]),
+            mcp_discovery=False,
+            tool_execution=False,
+            outcome="tools_loaded",
+        )
 
         connection_id = integration["id"]
 
@@ -115,11 +289,19 @@ async def build_user_integration_tools(
                 )
 
         for mcp_tool in mcp_tools:
-            tool = convert_mcp_tool(
-                mcp_tool=mcp_tool,
-                resolve_connection=resolve_connection,
-                provider=integration["provider"],
-            )
+            if redis is None:
+                tool = convert_mcp_tool(
+                    mcp_tool=mcp_tool,
+                    resolve_connection=resolve_connection,
+                    provider=integration["provider"],
+                )
+            else:
+                tool = convert_mcp_tool(
+                    mcp_tool=mcp_tool,
+                    resolve_connection=resolve_connection,
+                    provider=integration["provider"],
+                    redis=redis,
+                )
 
             all_tools.append(tool)
 
@@ -179,6 +361,7 @@ async def create_user_integration(
     db: AsyncSession,
     user_id: UUID,
     data: dict,
+    redis: Redis | None = None,
 ) -> IntegrationConnection:
 
     access_token = data.get("access_token")
@@ -191,7 +374,7 @@ async def create_user_integration(
 
     # Validate MCP server connection before saving.
     validate_mcp_server_url(data["server_url"])
-    await discover_tools(
+    mcp_tools = await discover_tools(
         server_url=data["server_url"],
         access_token=access_token,
     )
@@ -214,6 +397,28 @@ async def create_user_integration(
     db.add(integration)
     await db.commit()
     await db.refresh(integration)
+
+    if redis is not None:
+        try:
+            await cache_tool_definitions(
+                redis,
+                user_id=user_id,
+                integration_id=integration.id,
+                provider=integration.provider,
+                tools=mcp_tools,
+            )
+        except Exception as exc:
+            log_integration_operation(
+                logger,
+                operation="integration.tools.cache_write",
+                provider=integration.provider,
+                integration_id=str(integration.id),
+                mcp_discovery=False,
+                tool_execution=False,
+                outcome="failed",
+                error_type=type(exc).__name__,
+                level=logging.WARNING,
+            )
 
     return integration
 
@@ -243,6 +448,7 @@ async def delete_user_integration(
     db: AsyncSession,
     user_id: UUID,
     connection_id: UUID,
+    redis: Redis | None = None,
 ) -> None:
 
     result = await db.execute(
@@ -259,6 +465,13 @@ async def delete_user_integration(
 
     await db.delete(connection)
     await db.commit()
+    if redis is not None:
+        await invalidate_user_integration_tool_cache(
+            redis,
+            user_id=user_id,
+            integration_id=connection_id,
+            provider=connection.provider,
+        )
 
 
 async def create_pending_github_connection(
@@ -309,12 +522,53 @@ async def create_pending_github_connection(
     return connection
 
 
+async def prepare_github_reconnect(
+    db: AsyncSession,
+    user_id: UUID,
+    integration_id: UUID,
+    redis: Redis | None = None,
+) -> IntegrationConnection:
+    result = await db.execute(
+        select(IntegrationConnection)
+        .where(
+            IntegrationConnection.id == integration_id,
+            IntegrationConnection.user_id == user_id,
+            IntegrationConnection.provider == "github",
+            IntegrationConnection.status.in_(("connected", "reauthorization_required")),
+        )
+        .with_for_update()
+    )
+    connection = result.scalar_one_or_none()
+
+    if connection is None:
+        raise ValueError("GitHub integration not found or cannot be reconnected")
+
+    connection.status = "reauthorization_required"
+    connection.credentials_encrypted = None
+    connection.refresh_token_encrypted = None
+    connection.access_token_expires_at = None
+    connection.refresh_token_expires_at = None
+    connection.scopes = None
+    await db.commit()
+    await db.refresh(connection)
+
+    await invalidate_user_integration_tool_cache(
+        redis,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
+    return connection
+
+
 async def complete_github_mcp_oauth(
     user_id: UUID,
     integration_id: UUID,
     attempt_id: UUID,
+    redis: Redis | None = None,
 ) -> None:
     now = datetime.now(timezone.utc)
+    expected_github_account_id: str | None = None
 
     # 1. Validate ownership and atomically claim the attempt.
     async with AsyncSessionLocal() as db:
@@ -323,7 +577,9 @@ async def complete_github_mcp_oauth(
                 IntegrationConnection.id == integration_id,
                 IntegrationConnection.user_id == user_id,
                 IntegrationConnection.provider == "github",
-                IntegrationConnection.status == "pending",
+                IntegrationConnection.status.in_(
+                    ("pending", "reauthorization_required")
+                ),
                 IntegrationConnection.server_url == GITHUB_MCP_SERVER_URL,
             )
         )
@@ -331,6 +587,8 @@ async def complete_github_mcp_oauth(
 
         if connection is None:
             raise ValueError("GitHub integration is unavailable")
+
+        expected_github_account_id = connection.provider_account_id
 
         claim_result = await db.execute(
             update(IntegrationOAuthState)
@@ -356,16 +614,56 @@ async def complete_github_mcp_oauth(
         await db.commit()
 
     # 2. Run the actual MCP OAuth handshake.
+    await invalidate_user_integration_tool_cache(
+        redis,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
+    log_integration_operation(
+        logger,
+        operation="github.oauth.connection_verify",
+        provider="github",
+        integration_id=str(integration_id),
+        mcp_discovery=True,
+        tool_execution=False,
+        outcome="started",
+    )
     try:
         async with create_github_mcp_session(
             user_id=user_id,
             integration_id=integration_id,
             attempt_id=attempt_id,
             allow_interactive_auth=True,
+            redis=redis,
         ) as session:
-            await session.list_tools()
+            mcp_tools = (await session.list_tools()).tools
+        tokens = await DatabaseOAuthTokenStorage(
+            user_id=user_id,
+            integration_id=integration_id,
+        ).get_tokens()
+        if tokens is None:
+            raise RuntimeError("GitHub OAuth did not persist an access token")
 
-    except Exception:
+        github_user = await get_github_user(tokens.access_token)
+        github_account_id = str(github_user["github_id"])
+        if (
+            expected_github_account_id is not None
+            and github_account_id != str(expected_github_account_id)
+        ):
+            raise ValueError("GitHub account does not match the connected account")
+
+    except Exception as exc:
+        log_integration_operation(
+            logger,
+            operation="github.oauth.connection_verify",
+            provider="github",
+            integration_id=str(integration_id),
+            mcp_discovery=True,
+            tool_execution=False,
+            outcome="failed",
+            error_type=type(exc).__name__,
+        )
         # 3. Clean up partial user tokens after failure.
         async with AsyncSessionLocal() as db:
             await db.execute(
@@ -373,7 +671,9 @@ async def complete_github_mcp_oauth(
                 .where(
                     IntegrationConnection.id == integration_id,
                     IntegrationConnection.user_id == user_id,
-                    IntegrationConnection.status == "pending",
+                    IntegrationConnection.status.in_(
+                        ("pending", "reauthorization_required")
+                    ),
                 )
                 .values(
                     credentials_encrypted=None,
@@ -381,6 +681,7 @@ async def complete_github_mcp_oauth(
                     access_token_expires_at=None,
                     refresh_token_expires_at=None,
                     scopes=None,
+                    status="reauthorization_required",
                 )
             )
 
@@ -394,7 +695,12 @@ async def complete_github_mcp_oauth(
                 .values(
                     authorization_url=None,
                     authorization_code_encrypted=None,
-                    callback_error="GitHub MCP verification failed",
+                    callback_error=(
+                        "github_account_mismatch"
+                        if isinstance(exc, ValueError)
+                        and "does not match" in str(exc)
+                        else "GitHub MCP verification failed"
+                    ),
                     consumed_at=datetime.now(timezone.utc),
                 )
             )
@@ -402,6 +708,15 @@ async def complete_github_mcp_oauth(
             await db.commit()
 
         raise RuntimeError("GitHub MCP OAuth verification failed") from None
+    log_integration_operation(
+        logger,
+        operation="github.oauth.connection_verify",
+        provider="github",
+        integration_id=str(integration_id),
+        mcp_discovery=True,
+        tool_execution=False,
+        outcome="succeeded",
+    )
 
     # 4. Mark the connection as successfully connected.
     connected_at = datetime.now(timezone.utc)
@@ -413,12 +728,17 @@ async def complete_github_mcp_oauth(
                 IntegrationConnection.id == integration_id,
                 IntegrationConnection.user_id == user_id,
                 IntegrationConnection.provider == "github",
-                IntegrationConnection.status == "pending",
+                IntegrationConnection.status.in_(
+                    ("pending", "reauthorization_required")
+                ),
                 IntegrationConnection.server_url == GITHUB_MCP_SERVER_URL,
             )
             .values(
                 status="connected",
                 last_connected_at=connected_at,
+                provider_account_id=github_account_id,
+                provider_account_login=github_user["github_login"],
+                provider_avatar_url=github_user.get("avatar_url"),
             )
             .returning(IntegrationConnection.id)
         )
@@ -443,3 +763,25 @@ async def complete_github_mcp_oauth(
         )
 
         await db.commit()
+
+    if redis is not None:
+        try:
+            await cache_tool_definitions(
+                redis,
+                user_id=user_id,
+                integration_id=integration_id,
+                provider="github",
+                tools=mcp_tools,
+            )
+        except Exception as exc:
+            log_integration_operation(
+                logger,
+                operation="integration.tools.cache_write",
+                provider="github",
+                integration_id=str(integration_id),
+                mcp_discovery=False,
+                tool_execution=False,
+                outcome="failed",
+                error_type=type(exc).__name__,
+                level=logging.WARNING,
+            )

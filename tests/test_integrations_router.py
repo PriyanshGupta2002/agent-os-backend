@@ -30,6 +30,7 @@ def test_app():
 
     app.state.test_user = user
     app.state.test_db = db
+    app.state.redis = object()
 
     return app
 
@@ -132,6 +133,84 @@ async def test_get_integrations_does_not_expose_credentials(
 
 
 @pytest.mark.asyncio
+async def test_get_integrations_exposes_reauthorization_status_and_github_identity(
+    client,
+    monkeypatch,
+):
+    integration = SimpleNamespace(
+        id=uuid4(),
+        provider="github",
+        name="GitHub",
+        server_url="https://example.com/mcp",
+        auth_type="bearer",
+        status="reauthorization_required",
+        last_connected_at=None,
+        provider_account_login="octocat",
+        provider_avatar_url=None,
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    monkeypatch.setattr(
+        "modules.integrations.router.list_user_integrations",
+        AsyncMock(return_value=[integration]),
+    )
+
+    response = await client.get("/api/v1/integrations")
+
+    assert response.status_code == 200
+    assert response.json()[0]["status"] == "reauthorization_required"
+    assert response.json()[0]["provider_account_login"] == "octocat"
+
+
+@pytest.mark.asyncio
+async def test_reconnect_github_starts_oauth_for_owned_integration(
+    client,
+    test_app,
+    monkeypatch,
+):
+    integration_id = uuid4()
+    attempt_id = uuid4()
+    prepare_reconnect = AsyncMock(return_value=SimpleNamespace(id=integration_id))
+    create_attempt = AsyncMock(return_value=attempt_id)
+    complete_oauth = AsyncMock()
+    monkeypatch.setattr(
+        "modules.integrations.router.prepare_github_reconnect",
+        prepare_reconnect,
+    )
+    monkeypatch.setattr(
+        "modules.integrations.router.create_mcp_oauth_attempt",
+        create_attempt,
+    )
+    monkeypatch.setattr(
+        "modules.integrations.router.complete_github_mcp_oauth",
+        complete_oauth,
+    )
+
+    response = await client.post(
+        f"/api/v1/integrations/{integration_id}/github/reconnect"
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {
+        "integration_id": str(integration_id),
+        "attempt_id": str(attempt_id),
+        "status": "pending",
+    }
+    prepare_reconnect.assert_awaited_once_with(
+        db=test_app.state.test_db,
+        user_id=test_app.state.test_user.id,
+        integration_id=integration_id,
+        redis=test_app.state.redis,
+    )
+    complete_oauth.assert_awaited_once_with(
+        user_id=test_app.state.test_user.id,
+        integration_id=integration_id,
+        attempt_id=attempt_id,
+        redis=test_app.state.redis,
+    )
+
+
+@pytest.mark.asyncio
 async def test_create_integration_success(client, test_app, monkeypatch):
     integration = SimpleNamespace(
         id=uuid4(),
@@ -173,6 +252,7 @@ async def test_create_integration_success(client, test_app, monkeypatch):
         db=test_app.state.test_db,
         user_id=test_app.state.test_user.id,
         data=payload,
+        redis=test_app.state.redis,
     )
 
 
@@ -348,6 +428,7 @@ async def test_get_integration_tools_success(
         db=test_app.state.test_db,
         user_id=test_app.state.test_user.id,
         connection_id=integration_id,
+        redis=test_app.state.redis,
     )
 
 
@@ -388,6 +469,7 @@ async def test_get_integration_tools_reject_other_users_connection(
         db=test_app.state.test_db,
         user_id=test_app.state.test_user.id,
         connection_id=integration_id,
+        redis=test_app.state.redis,
     )
 
 
@@ -415,6 +497,7 @@ async def test_delete_integration_success(
         db=test_app.state.test_db,
         user_id=test_app.state.test_user.id,
         connection_id=integration_id,
+        redis=test_app.state.redis,
     )
 
 
@@ -455,6 +538,7 @@ async def test_delete_integration_rejects_other_users_connection(
         db=test_app.state.test_db,
         user_id=test_app.state.test_user.id,
         connection_id=integration_id,
+        redis=test_app.state.redis,
     )
 
 

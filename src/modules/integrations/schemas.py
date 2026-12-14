@@ -23,6 +23,8 @@ class IntegrationResponse(BaseModel):
     auth_type: str
     status: str
     last_connected_at: datetime | None
+    provider_account_login: str | None = None
+    provider_avatar_url: str | None = None
     created_at: datetime
     updated_at: datetime
 
