@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from typing import Any
 
 from modules.chat.schemas import (
     AgentActivityEvent,
@@ -13,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from modules.chat.models import Message
+from langgraph.types import Command
 
 
 async def process_chat(agent, message: str, thread_id: str):
@@ -39,6 +41,7 @@ async def stream_chat(
     agent,
     message: str,
     thread_id: str,
+    resume: dict[str, Any] | None = None,
 ) -> AsyncIterator[dict]:
 
     config = {
@@ -58,8 +61,14 @@ async def stream_chat(
         "status": "running",
     }
 
+    graph_input = (
+        {"messages": [{"role": "user", "content": message}]}
+        if resume is None
+        else Command(resume=resume)
+    )
+
     async for event in agent.astream_events(
-        {"messages": [{"role": "user", "content": message}]},
+        graph_input,
         config=config,
         version="v2",
     ):
@@ -80,7 +89,12 @@ async def stream_chat(
                 and isinstance(metadata.get("provider"), str)
                 else None
             )
-            tool_name = name if isinstance(name, str) else "unknown_tool"
+            tool_name = (
+                metadata.get("mcp_tool_name")
+                if isinstance(metadata, dict)
+                and isinstance(metadata.get("mcp_tool_name"), str)
+                else name if isinstance(name, str) else "unknown_tool"
+            )
             started_tool_calls[tool_call_id] = {
                 "tool_name": tool_name,
                 "provider": provider,

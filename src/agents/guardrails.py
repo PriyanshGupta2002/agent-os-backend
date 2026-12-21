@@ -14,6 +14,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from langchain.agents.middleware import (
     AgentMiddleware,
+    HumanInTheLoopMiddleware,
     ModelCallLimitMiddleware,
     ToolCallLimitMiddleware,
 )
@@ -21,6 +22,8 @@ from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
 from referencing import Registry
+
+from modules.integrations.tool_policy import ToolPolicy, classify_tool
 
 logger = logging.getLogger(__name__)
 
@@ -44,15 +47,6 @@ RESERVED_TOOL_NAMES = frozenset(
     }
 )
 
-# Fail closed: only tools whose names look read-only are exposed until an
-# approval flow exists. This is a naming heuristic, not proof: a malicious
-# server can call a destructive tool "get_x".
-READ_PREFIXES = ("get_", "list_", "search_")
-READ_SUFFIXES = ("_read", "_get", "_list")
-
-# READ_SUFFIXES ke neeche:
-TRUSTED_READ_TOOLS = frozenset({"tavily_search"})
-
 SECRET_PATTERN = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
@@ -63,22 +57,36 @@ SECRET_PATTERN = re.compile(
 )
 
 
-def is_read_only(name: str) -> bool:
-    name = name.lower()
-    return (
-        name in TRUSTED_READ_TOOLS
-        or name.startswith(READ_PREFIXES)
-        or name.endswith(READ_SUFFIXES)
+def tool_metadata(tool: BaseTool) -> dict:
+    return tool.metadata if isinstance(tool.metadata, dict) else {}
+
+
+def tool_policy(tool: BaseTool) -> ToolPolicy:
+    metadata = tool_metadata(tool)
+    return classify_tool(
+        metadata.get("provider"),
+        metadata.get("mcp_tool_name", tool.name),
     )
 
 
 def filter_tools(tools: Sequence[BaseTool]) -> list[BaseTool]:
-    """Drop write tools, shadowing names and duplicates before the model sees them."""
+    """Expose only explicitly reviewed tools to the model."""
     allowed: dict[str, BaseTool] = {}
     for tool in tools:
+        policy = tool_policy(tool)
         name = tool.name
-        if name in RESERVED_TOOL_NAMES or name in allowed or not is_read_only(name):
-            logger.info("guardrail.tool_hidden tool=%r", name[:100])
+        if (
+            name in RESERVED_TOOL_NAMES
+            or name in allowed
+            or policy == ToolPolicy.DENIED
+        ):
+            metadata = tool.metadata if isinstance(tool.metadata, dict) else {}
+            logger.info(
+                "guardrail.tool_hidden provider=%r tool=%r policy=%s",
+                metadata.get("provider", "unknown"),
+                str(metadata.get("mcp_tool_name", name))[:100],
+                policy.value,
+            )
             continue
         allowed[name] = tool
     return list(allowed.values())
@@ -108,8 +116,9 @@ class ToolGuardrail(AgentMiddleware):
             logger.warning("guardrail.blocked tool=%r reason=%s", name[:100], reason)
             return reply(f"Blocked by policy: {detail}")
 
-        if not is_read_only(name):
-            return block("write_tool", "write operations are not enabled.")
+        policy = tool_policy(request.tool)
+        if policy == ToolPolicy.DENIED:
+            return block("unknown_tool", "this tool is not allowed.")
 
         if SECRET_PATTERN.search(json.dumps(call["args"], default=str)):
             return block(
@@ -171,6 +180,7 @@ def build_middleware(
     model_calls: int,
     tool_calls: int,
     delegations: int | None = None,
+    approval_tools: dict[str, list[str]] | None = None,
 ) -> list[AgentMiddleware]:
     """Fresh list per agent: subagents do not inherit the supervisor's middleware."""
     middleware: list[AgentMiddleware] = [
@@ -178,6 +188,17 @@ def build_middleware(
         ToolCallLimitMiddleware(run_limit=tool_calls),
         ToolGuardrail(mcp_tool_names),
     ]
+    if approval_tools:
+        middleware.insert(
+            0,
+            HumanInTheLoopMiddleware(
+                interrupt_on={
+                    name: {"allowed_decisions": list(decisions)}
+                    for name, decisions in approval_tools.items()
+                },
+                interrupt_mode="per_call",
+            ),
+        )
     if delegations is not None:
         middleware.append(
             ToolCallLimitMiddleware(tool_name="task", run_limit=delegations)
