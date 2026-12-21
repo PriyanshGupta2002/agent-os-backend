@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 from uuid import uuid4
 
 from modules.agent_protocol.services import AgentProtocolService
@@ -51,8 +52,17 @@ async def test_agent_protocol_persists_user_and_assistant_messages(
         test_session_factory,
     )
 
+    class FakeAgent:
+        async def aget_state(self, config):
+            return SimpleNamespace(tasks=[])
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.create_agent",
+        lambda **kwargs: FakeAgent(),
+    )
+
     # Mock the agent stream
-    async def fake_stream_chat(agent, message, thread_id):
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
         yield {"type": "token", "content": "Hello "}
         yield {"type": "token", "content": "from AgentOS"}
 

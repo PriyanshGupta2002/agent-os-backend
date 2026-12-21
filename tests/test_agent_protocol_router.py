@@ -393,3 +393,147 @@ async def test_cancel_run_conversation_not_found(client, test_app, monkeypatch):
     assert response.json()["detail"] == "Conversation not found"
 
     mock_service.cancel_run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_list_run_approvals_success(client, test_app, monkeypatch):
+    from datetime import datetime, timezone
+
+    from modules.agent_protocol.schemas import ToolApprovalResponse
+
+    app, user = test_app
+    thread_id = uuid4()
+    run_id = uuid4()
+    now = datetime.now(timezone.utc)
+
+    approval = ToolApprovalResponse(
+        approval_id=uuid4(),
+        run_id=run_id,
+        conversation_id=thread_id,
+        provider="github",
+        integration_name="My GitHub",
+        tool_name="create_issue",
+        summary="Create a GitHub issue",
+        arguments={"title": "Bug"},
+        allowed_decisions=["approve", "reject", "respond"],
+        status="pending",
+        created_at=now,
+        expires_at=now,
+    )
+
+    mock_service = Mock()
+    mock_service.list_approvals = AsyncMock(return_value=[approval])
+    app.state.agent_protocol_service = mock_service
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        AsyncMock(return_value=Mock()),
+    )
+
+    response = await client.get(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/approvals"
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload["approvals"]) == 1
+    assert payload["approvals"][0]["tool_name"] == "create_issue"
+    assert payload["approvals"][0]["allowed_decisions"] == [
+        "approve",
+        "reject",
+        "respond",
+    ]
+
+    mock_service.list_approvals.assert_awaited_once_with(
+        thread_id=thread_id,
+        run_id=run_id,
+        user_id=user.id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_run_approval_success(client, test_app, monkeypatch):
+    from datetime import datetime, timezone
+
+    from modules.agent_protocol.schemas import ToolApprovalResponse
+
+    app, user = test_app
+    thread_id = uuid4()
+    run_id = uuid4()
+    approval_id = uuid4()
+    now = datetime.now(timezone.utc)
+
+    resolved = ToolApprovalResponse(
+        approval_id=approval_id,
+        run_id=run_id,
+        conversation_id=thread_id,
+        provider="github",
+        integration_name=None,
+        tool_name="create_issue",
+        summary="Create a GitHub issue",
+        arguments={},
+        allowed_decisions=["approve", "reject", "respond"],
+        status="answered",
+        created_at=now,
+        expires_at=now,
+    )
+
+    mock_service = Mock()
+    mock_service.resolve_approval = AsyncMock(return_value=resolved)
+    app.state.agent_protocol_service = mock_service
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        AsyncMock(return_value=Mock()),
+    )
+
+    response = await client.post(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/approvals/{approval_id}",
+        json={"decision": "respond", "message": "Done manually"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "answered"
+
+    mock_service.resolve_approval.assert_awaited_once_with(
+        thread_id=thread_id,
+        run_id=run_id,
+        approval_id=approval_id,
+        user_id=user.id,
+        decision="respond",
+        message="Done manually",
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_run_approval_error_mapping(client, test_app, monkeypatch):
+    app, _ = test_app
+    thread_id = uuid4()
+    run_id = uuid4()
+    approval_id = uuid4()
+
+    mock_service = Mock()
+    mock_service.resolve_approval = AsyncMock(
+        side_effect=ValueError("This decision is not allowed for this tool")
+    )
+    app.state.agent_protocol_service = mock_service
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.router.get_conversation",
+        AsyncMock(return_value=Mock()),
+    )
+
+    response = await client.post(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/approvals/{approval_id}",
+        json={"decision": "respond", "message": "Nope"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "This decision is not allowed for this tool"
+
+    mock_service.resolve_approval.side_effect = ValueError("Approval is stale or no longer matches the paused tool call")
+    response = await client.post(
+        f"/api/v1/agent-protocol/threads/{thread_id}/runs/{run_id}/approvals/{approval_id}",
+        json={"decision": "approve"},
+    )
+    assert response.status_code == 409

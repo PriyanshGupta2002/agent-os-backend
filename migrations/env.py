@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from modules.authentication.models import User
 from modules.conversations.models import Conversation
 from modules.chat.models import Message
-from modules.runs.models import Run
+from modules.runs.models import Run, ToolApproval
 from modules.integrations.models import IntegrationConnection, IntegrationOAuthState
 
 from core.config import settings

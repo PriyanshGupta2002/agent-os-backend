@@ -1,10 +1,13 @@
 from typing import Any
 from collections.abc import Awaitable, Callable
+from hashlib import sha256
+import re
 
 import httpx2
 from langchain_core.tools import StructuredTool
 from redis.asyncio import Redis
 
+from modules.integrations.tool_policy import classify_tool
 from modules.integrations.mcp_client import (
     execute_tool,
     execute_github_tool,
@@ -19,10 +22,23 @@ def convert_mcp_tool(
     mcp_tool: Any,
     resolve_connection: Callable[[], Awaitable[dict]],
     provider: str | None = None,
+    integration_id: str | None = None,
+    integration_name: str | None = None,
     redis: Redis | None = None,
 ) -> StructuredTool:
 
     input_schema = mcp_tool.input_schema
+    resolved_provider = provider or "unknown"
+    resolved_integration_id = integration_id or "unknown"
+    alias_suffix = sha256(
+        f"{resolved_provider}\0{resolved_integration_id}\0{mcp_tool.name}".encode()
+    ).hexdigest()[:12]
+    alias_prefix = re.sub(
+        r"[^a-zA-Z0-9_-]+",
+        "_",
+        f"{resolved_provider}_{mcp_tool.name}",
+    ).strip("_")
+    tool_alias = f"{alias_prefix[:80]}_{alias_suffix}"
 
     # Pass the server's JSON Schema through so the model sees real types, enums
     # and descriptions, and the guardrail can validate arguments against it.
@@ -122,8 +138,17 @@ def convert_mcp_tool(
 
     return StructuredTool.from_function(
         coroutine=execute_mcp_tool,
-        name=mcp_tool.name,
+        name=tool_alias,
         description=mcp_tool.description or mcp_tool.name,
         args_schema=args_schema,
-        metadata={"provider": provider} if provider else None,
+        metadata={
+            "provider": resolved_provider,
+            "integration_id": integration_id,
+            "integration_name": integration_name,
+            "mcp_tool_name": mcp_tool.name,
+            "tool_policy": classify_tool(
+                resolved_provider,
+                mcp_tool.name,
+            ).value,
+        },
     )

@@ -294,12 +294,16 @@ async def build_user_integration_tools(
                     mcp_tool=mcp_tool,
                     resolve_connection=resolve_connection,
                     provider=integration["provider"],
+                    integration_id=str(integration["id"]),
+                    integration_name=integration.get("name"),
                 )
             else:
                 tool = convert_mcp_tool(
                     mcp_tool=mcp_tool,
                     resolve_connection=resolve_connection,
                     provider=integration["provider"],
+                    integration_id=str(integration["id"]),
+                    integration_name=integration.get("name"),
                     redis=redis,
                 )
 

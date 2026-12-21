@@ -246,9 +246,17 @@ async def test_build_user_integration_tools(monkeypatch):
             SimpleNamespace(name="send_email"),
         ]
 
-    def mock_convert_mcp_tool(mcp_tool, resolve_connection, provider=None):
+    def mock_convert_mcp_tool(
+        mcp_tool,
+        resolve_connection,
+        provider=None,
+        integration_id=None,
+        integration_name=None,
+        redis=None,
+    ):
         assert callable(resolve_connection)
         assert provider in {"github", "gmail"}
+        assert integration_id is not None
         return SimpleNamespace(name=mcp_tool.name)
 
     monkeypatch.setattr(
@@ -320,7 +328,8 @@ async def test_first_discovery_connects_to_github_and_caches_tool_metadata(
         redis=redis,
     )
 
-    assert [tool.name for tool in tools] == ["list_repositories"]
+    assert [tool.metadata["mcp_tool_name"] for tool in tools] == ["list_repositories"]
+    assert tools[0].name.startswith("github_list_repositories_")
     assert tools[0].description == mcp_tool.description
     assert "owner" in tools[0].args_schema["properties"]
     discover.assert_awaited_once_with(
@@ -375,8 +384,13 @@ async def test_second_agent_construction_uses_cached_github_definitions(
         redis=redis,
     )
 
-    assert [tool.name for tool in first_tools] == ["list_repositories"]
-    assert [tool.name for tool in second_tools] == ["list_repositories"]
+    assert [tool.metadata["mcp_tool_name"] for tool in first_tools] == [
+        "list_repositories"
+    ]
+    assert [tool.metadata["mcp_tool_name"] for tool in second_tools] == [
+        "list_repositories"
+    ]
+    assert first_tools[0].name == second_tools[0].name
     discover.assert_awaited_once()
 
 
@@ -418,8 +432,12 @@ async def test_github_tool_cache_is_scoped_to_user_id(
         redis=redis,
     )
 
-    assert [tool.name for tool in first_tools] == ["list_repositories"]
-    assert [tool.name for tool in other_user_tools] == ["list_repositories"]
+    assert [tool.metadata["mcp_tool_name"] for tool in first_tools] == [
+        "list_repositories"
+    ]
+    assert [tool.metadata["mcp_tool_name"] for tool in other_user_tools] == [
+        "list_repositories"
+    ]
     assert discover.await_count == 2
     assert len(redis.values) == 2
     assert len(set(redis.values)) == 2
@@ -510,7 +528,7 @@ async def test_failed_github_discovery_does_not_break_other_integrations(
         redis=FakeRedis(),
     )
 
-    assert [tool.name for tool in tools] == ["search_emails"]
+    assert [tool.metadata["mcp_tool_name"] for tool in tools] == ["search_emails"]
     assert discover_other.awaited_once
     failure_logs = [
         record

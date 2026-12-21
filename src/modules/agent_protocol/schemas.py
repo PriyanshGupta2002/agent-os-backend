@@ -1,4 +1,5 @@
 from typing import Any, Literal, Annotated
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -71,3 +72,46 @@ class ProtocolEvent(BaseModel):
 class CancelRunResponse(BaseModel):
     status: Literal["success"] = "success"
     message: str = "Cancellation requested"
+
+
+ApprovalStatus = Literal[
+    "pending",
+    "approved",
+    "rejected",
+    "answered",
+    "expired",
+    "failed",
+    "cancelled",
+]
+
+ApprovalDecision = Literal["approve", "reject", "respond"]
+
+
+class ToolApprovalResponse(BaseModel):
+    approval_id: UUID
+    run_id: UUID
+    conversation_id: UUID
+    provider: str
+    integration_name: str | None
+    tool_name: str
+    summary: str
+    arguments: dict[str, Any]
+    allowed_decisions: list[ApprovalDecision]
+    status: ApprovalStatus
+    created_at: datetime
+    expires_at: datetime
+
+
+class PendingApprovalsResponse(BaseModel):
+    approvals: list[ToolApprovalResponse]
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decision: ApprovalDecision
+    message: str | None = None
+
+
+class ApprovalResolutionResponse(BaseModel):
+    approval_id: UUID
+    status: ApprovalStatus
+    message: str

@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 from unittest.mock import AsyncMock, Mock
 
@@ -88,9 +89,13 @@ def mock_message_persistence(monkeypatch):
         "modules.agent_protocol.services.build_user_integration_tools",
         AsyncMock(return_value=[]),
     )
+    class FakeAgent:
+        async def aget_state(self, config):
+            return SimpleNamespace(tasks=[])
+
     monkeypatch.setattr(
         "modules.agent_protocol.services.create_agent",
-        Mock(return_value=object()),
+        Mock(return_value=FakeAgent()),
     )
 
     class FakeAsyncSession:
@@ -99,6 +104,9 @@ def mock_message_persistence(monkeypatch):
 
         async def __aexit__(self, exc_type, exc_value, traceback):
             return False
+
+        async def get(self, model, key):
+            return None
 
     monkeypatch.setattr(
         "modules.agent_protocol.services.AsyncSessionLocal",
@@ -123,6 +131,11 @@ class FakeEventBroker:
         return event
 
 
+class FakeRunManager:
+    async def get_run(self, run_id):
+        return SimpleNamespace(partial_response=None)
+
+
 def assert_user_message_saved(save_mock, thread_id, content):
     save_mock.assert_awaited_once()
 
@@ -143,7 +156,7 @@ async def test_execute_publishes_protocol_events(
         build_tools,
     )
 
-    async def fake_stream_chat(agent, message, thread_id):
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
         yield {
             "type": "activity",
             "agent": "researcher",
@@ -170,7 +183,7 @@ async def test_execute_publishes_protocol_events(
     redis_client = object()
     service = AgentProtocolService(
         agent=object(),
-        run_manager=object(),
+        run_manager=FakeRunManager(),
         event_broker=broker,
         redis=redis_client,
     )
@@ -235,7 +248,7 @@ async def test_execute_publishes_failure_event(
     monkeypatch,
     mock_message_persistence,
 ):
-    async def failing_stream_chat(agent, message, thread_id):
+    async def failing_stream_chat(agent, message, thread_id, resume=None):
         raise RuntimeError("Agent execution failed")
         yield  # Makes this an async generator.
 
@@ -247,7 +260,7 @@ async def test_execute_publishes_failure_event(
     broker = FakeEventBroker()
     service = AgentProtocolService(
         agent=object(),
-        run_manager=object(),
+        run_manager=FakeRunManager(),
         event_broker=broker,
     )
 
@@ -296,7 +309,7 @@ async def test_cancel_run_publishes_interrupted_event(
     broker = FakeEventBroker()
     started = asyncio.Event()
 
-    async def fake_stream_chat(agent, message, thread_id):
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
         yield {
             "type": "activity",
             "agent": "researcher",
@@ -369,7 +382,7 @@ async def test_execute_fails_when_assistant_message_persistence_fails(
     monkeypatch,
     mock_message_persistence,
 ):
-    async def fake_stream_chat(agent, message, thread_id):
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
         yield {"type": "token", "content": "Hello AgentOS"}
         yield {"type": "done"}
 
@@ -387,7 +400,7 @@ async def test_execute_fails_when_assistant_message_persistence_fails(
     broker = FakeEventBroker()
     service = AgentProtocolService(
         agent=object(),
-        run_manager=object(),
+        run_manager=FakeRunManager(),
         event_broker=broker,
     )
 
@@ -520,7 +533,7 @@ async def test_agent_protocol_run_completes_successfully(
     manager = RunManager()
     broker = FakeEventBroker()
 
-    async def fake_stream_chat(agent, message, thread_id):
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
         yield {"type": "token", "content": "Hello "}
         yield {"type": "token", "content": "AgentOS"}
 
@@ -579,7 +592,7 @@ async def test_agent_protocol_run_fails_on_agent_exception(
     manager = RunManager()
     broker = FakeEventBroker()
 
-    async def failing_stream_chat(agent, message, thread_id):
+    async def failing_stream_chat(agent, message, thread_id, resume=None):
         raise RuntimeError("Agent execution failed")
         yield  # Makes this an async generator.
 
@@ -707,7 +720,7 @@ async def test_agent_protocol_recovers_after_failed_run(
     broker = FakeEventBroker()
     call_count = 0
 
-    async def fake_stream_chat(agent, message, thread_id):
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
         nonlocal call_count
         call_count += 1
 
@@ -789,3 +802,330 @@ async def test_agent_protocol_recovers_after_failed_run(
 
     assert (str(first_run_id), "failed") in lifecycle_events
     assert (str(second_run_id), "completed") in lifecycle_events
+
+
+# ---------------------------------------------------------------------------
+# Human-in-the-loop tool approvals
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from modules.runs.manager import RunPaused  # noqa: E402
+from modules.runs.models import ToolApproval  # noqa: E402
+
+
+@pytest_asyncio.fixture
+async def approval_context():
+    async with AsyncSessionLocal() as db:
+        user = User(
+            email=f"approval-{uuid4()}@example.com",
+            hashed_password="test-password-hash",
+        )
+        db.add(user)
+        await db.flush()
+
+        conversation = Conversation(
+            user_id=user.id,
+            title="Approval Conversation",
+        )
+        db.add(conversation)
+        await db.commit()
+        await db.refresh(user)
+        await db.refresh(conversation)
+
+        user_id = user.id
+        conversation_id = conversation.id
+
+    yield user_id, conversation_id
+
+    async with AsyncSessionLocal() as db:
+        user = await db.get(User, user_id)
+        if user is not None:
+            await db.delete(user)
+            await db.commit()
+
+
+def make_write_tool(tool_name="create_issue"):
+    tool = Mock()
+    tool.name = f"github_{tool_name}_abc123"
+    tool.metadata = {
+        "provider": "github",
+        "mcp_tool_name": tool_name,
+        "tool_policy": "write",
+        "integration_id": str(uuid4()),
+        "integration_name": "My GitHub",
+    }
+    return tool
+
+
+def make_interrupt(tool, *, interrupt_id="interrupt-1", tool_call_id="call-1"):
+    return SimpleNamespace(
+        id=interrupt_id,
+        value={
+            "type": "tool_approval",
+            "tool_call_id": tool_call_id,
+            "name": tool.name,
+            "args": {"owner": "acme", "repo": "app", "title": "Bug"},
+            "description": "Create an issue",
+        },
+    )
+
+
+class StatefulFakeAgent:
+    def __init__(self, interrupts_by_call):
+        self.interrupts_by_call = interrupts_by_call
+        self.calls = 0
+
+    async def aget_state(self, config):
+        interrupts = self.interrupts_by_call[
+            min(self.calls, len(self.interrupts_by_call) - 1)
+        ]
+        self.calls += 1
+        return SimpleNamespace(
+            tasks=[SimpleNamespace(interrupts=interrupts)] if interrupts else []
+        )
+
+
+async def prepare_paused_run(
+    monkeypatch,
+    approval_context,
+    *,
+    tool=None,
+    interrupt_id="interrupt-1",
+):
+    user_id, conversation_id = approval_context
+    tool = tool or make_write_tool()
+    interrupt = make_interrupt(tool, interrupt_id=interrupt_id)
+    agent = StatefulFakeAgent([[interrupt], [interrupt], []])
+    stream_calls = []
+
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
+        stream_calls.append(resume)
+        yield {"type": "token", "content": "Checking GitHub access. "}
+        yield {"type": "done"}
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.create_agent",
+        Mock(return_value=agent),
+    )
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.build_user_integration_tools",
+        AsyncMock(return_value=[tool]),
+    )
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.stream_chat",
+        fake_stream_chat,
+    )
+
+    manager = RunManager()
+    run = await manager.create_run(conversation_id)
+    await manager.start_run(run.id)
+    broker = FakeEventBroker()
+    service = AgentProtocolService(
+        agent=None,
+        run_manager=manager,
+        event_broker=broker,
+        checkpointer=object(),
+    )
+
+    with pytest.raises(RunPaused):
+        await service._execute(
+            run_id=run.id,
+            thread_id=str(conversation_id),
+            message="Create an issue",
+            user_id=user_id,
+        )
+
+    return service, manager, broker, run, tool, interrupt, stream_calls, user_id, conversation_id
+
+
+@pytest.mark.asyncio
+async def test_execute_pauses_and_persists_write_approval(
+    monkeypatch,
+    approval_context,
+):
+    (
+        service,
+        manager,
+        broker,
+        run,
+        tool,
+        interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    refreshed = await manager.get_run(run.id)
+    assert refreshed is not None
+    assert refreshed.status == RunStatus.WAITING_APPROVAL.value
+    assert refreshed.partial_response == "Checking GitHub access. "
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    assert len(approvals) == 1
+    approval = approvals[0]
+    assert approval.provider == "github"
+    assert approval.tool_name == "create_issue"
+    assert approval.summary == "Create a GitHub issue"
+    assert approval.status == "pending"
+    assert approval.allowed_decisions == ["approve", "reject", "respond"]
+    assert approval.integration_name == "My GitHub"
+
+    approval_events = [
+        event
+        for event in broker.events
+        if event.method == "activity"
+        and event.params.data.get("type") == "approval_required"
+    ]
+    assert len(approval_events) == 1
+    data = approval_events[0].params.data
+    assert data["approval_id"] == str(approval.approval_id)
+    assert data["allowed_decisions"] == ["approve", "reject", "respond"]
+    assert data["arguments"]["title"] == "Bug"
+    assert any(
+        event.method == "lifecycle"
+        and event.params.data.get("event") == "waiting_approval"
+        for event in broker.events
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decision", "message", "expected_status", "expected_event"),
+    [
+        ("approve", None, "approved", "approval_resolved"),
+        ("reject", None, "rejected", "approval_rejected"),
+        ("respond", "I created it manually", "answered", "approval_answered"),
+    ],
+)
+async def test_resolve_approval_resumes_run(
+    monkeypatch,
+    approval_context,
+    decision,
+    message,
+    expected_status,
+    expected_event,
+):
+    (
+        service,
+        manager,
+        broker,
+        run,
+        tool,
+        interrupt,
+        stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    approval_id = approvals[0].approval_id
+
+    resolved = await service.resolve_approval(
+        thread_id=conversation_id,
+        run_id=run.id,
+        approval_id=approval_id,
+        user_id=user_id,
+        decision=decision,
+        message=message,
+    )
+    assert resolved.status == expected_status
+
+    task = manager._tasks[run.id]
+    await task
+
+    refreshed = await manager.get_run(run.id)
+    assert refreshed is not None
+    assert refreshed.status == RunStatus.COMPLETED.value
+    assert refreshed.partial_response is None
+
+    assert stream_calls[-1] == {
+        interrupt.id: (
+            {"type": "respond", "message": message}
+            if decision == "respond"
+            else {"type": decision}
+        )
+    }
+    assert any(
+        event.method == "activity"
+        and event.params.data.get("type") == expected_event
+        for event in broker.events
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_approval_rejects_unknown_decision_for_tool(
+    monkeypatch,
+    approval_context,
+):
+    tool = make_write_tool("create_branch")
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        _interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context, tool=tool)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    assert approvals[0].allowed_decisions == ["approve", "reject"]
+
+    with pytest.raises(ValueError, match="not allowed for this tool"):
+        await service.resolve_approval(
+            thread_id=conversation_id,
+            run_id=run.id,
+            approval_id=approvals[0].approval_id,
+            user_id=user_id,
+            decision="respond",
+            message="Nope",
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolve_approval_requires_answer_for_respond(
+    monkeypatch,
+    approval_context,
+):
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        _interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+
+    with pytest.raises(ValueError, match="An answer is required"):
+        await service.resolve_approval(
+            thread_id=conversation_id,
+            run_id=run.id,
+            approval_id=approvals[0].approval_id,
+            user_id=user_id,
+            decision="respond",
+            message="   ",
+        )

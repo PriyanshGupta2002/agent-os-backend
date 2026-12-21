@@ -200,3 +200,47 @@ def normalize_run_lifecycle_event(
             data=data,
         ),
     )
+
+
+def normalize_tool_approval_event(
+    event_type: str,
+    *,
+    run_id: str,
+    approval_id: str,
+    conversation_id: str,
+    provider: str,
+    status: str | None = None,
+    integration_name: str | None = None,
+    tool_name: str | None = None,
+    summary: str | None = None,
+    arguments: dict[str, Any] | None = None,
+    allowed_decisions: Any = None,
+) -> ProtocolEvent:
+    data: dict[str, Any] = {
+        "type": event_type,
+        "run_id": run_id,
+        "approval_id": approval_id,
+        "conversation_id": conversation_id,
+        "status": status or event_type.removeprefix("approval_"),
+    }
+
+    if event_type == "approval_required":
+        data.update(
+            {
+                "provider": provider,
+                "tool_name": tool_name,
+                "summary": summary,
+                "arguments": arguments or {},
+                "integration_name": integration_name,
+                "allowed_decisions": list(allowed_decisions or ()),
+            }
+        )
+
+    return ProtocolEvent(
+        method="activity",
+        params=EventParams(
+            namespace=[],
+            timestamp=int(datetime.now(timezone.utc).timestamp() * 1000),
+            data=data,
+        ),
+    )

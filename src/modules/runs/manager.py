@@ -11,9 +11,14 @@ from modules.runs.models import Run
 class RunStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class RunPaused(Exception):
+    """Signal that LangGraph persisted pending tool approval interrupts."""
 
 
 class RunManager:
@@ -30,6 +35,7 @@ class RunManager:
                         [
                             RunStatus.PENDING.value,
                             RunStatus.RUNNING.value,
+                            RunStatus.WAITING_APPROVAL.value,
                         ]
                     ),
                 )
@@ -71,6 +77,7 @@ class RunManager:
                         [
                             RunStatus.PENDING.value,
                             RunStatus.RUNNING.value,
+                            RunStatus.WAITING_APPROVAL.value,
                         ]
                     ),
                 )
@@ -129,6 +136,44 @@ class RunManager:
 
             return run_result.scalar_one()
 
+    async def wait_for_approval(self, run_id: UUID) -> Run:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status.in_(
+                        [
+                            RunStatus.RUNNING.value,
+                            RunStatus.WAITING_APPROVAL.value,
+                        ]
+                    ),
+                )
+                .values(status=RunStatus.WAITING_APPROVAL.value)
+                .returning(Run.id)
+            )
+            if result.scalar_one_or_none() is None:
+                raise ValueError("Run is not active and cannot await approval")
+            await db.commit()
+            return (await db.execute(select(Run).where(Run.id == run_id))).scalar_one()
+
+    async def resume_waiting_run(self, run_id: UUID, execution) -> asyncio.Task:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                update(Run)
+                .where(
+                    Run.id == run_id,
+                    Run.status == RunStatus.WAITING_APPROVAL.value,
+                )
+                .values(status=RunStatus.RUNNING.value)
+                .returning(Run.id)
+            )
+            if result.scalar_one_or_none() is None:
+                raise ValueError("Run is not waiting for approval")
+            await db.commit()
+
+        return await self._schedule(run_id, execution)
+
     async def fail_run(self, run_id: UUID, error: str) -> Run:
         async with AsyncSessionLocal() as db:
             result = await db.execute(
@@ -163,11 +208,16 @@ class RunManager:
     ) -> asyncio.Task:
 
         await self.start_run(run_id)
+        return await self._schedule(run_id, execution)
 
+    async def _schedule(self, run_id: UUID, execution) -> asyncio.Task:
         async def runner():
             try:
                 await execution()
                 await self.complete_run(run_id)
+
+            except RunPaused:
+                await self.wait_for_approval(run_id)
 
             except asyncio.CancelledError:
                 await self.mark_cancelled(run_id)
@@ -177,7 +227,8 @@ class RunManager:
                 await self.fail_run(run_id, str(exc))
 
             finally:
-                self._tasks.pop(run_id, None)
+                if self._tasks.get(run_id) is asyncio.current_task():
+                    self._tasks.pop(run_id, None)
 
         task = asyncio.create_task(runner())
 
@@ -190,6 +241,9 @@ class RunManager:
 
         if run is None:
             raise ValueError("Run not found")
+
+        if run.status == RunStatus.WAITING_APPROVAL.value:
+            return await self.mark_cancelled(run_id)
 
         if run.status != RunStatus.RUNNING.value:
             raise ValueError("Only running runs can be cancelled")
@@ -209,7 +263,12 @@ class RunManager:
                 update(Run)
                 .where(
                     Run.id == run_id,
-                    Run.status == RunStatus.RUNNING.value,
+                    Run.status.in_(
+                        [
+                            RunStatus.RUNNING.value,
+                            RunStatus.WAITING_APPROVAL.value,
+                        ]
+                    ),
                 )
                 .values(
                     status=RunStatus.CANCELLED.value,

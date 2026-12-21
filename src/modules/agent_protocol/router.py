@@ -20,10 +20,13 @@ from modules.conversations.services import (
     ConversationNotFoundError,
 )
 from modules.agent_protocol.schemas import (
+    ApprovalDecisionRequest,
     CommandRequest,
     CommandSuccessResponse,
+    PendingApprovalsResponse,
     RunStartResult,
     CancelRunResponse,
+    ToolApprovalResponse,
 )
 from modules.agent_protocol.redis_broker import ReplayGapError
 
@@ -158,6 +161,85 @@ async def stream_run_events(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.get(
+    "/threads/{thread_id}/runs/{run_id}/approvals",
+    response_model=PendingApprovalsResponse,
+)
+async def list_run_approvals(
+    thread_id: UUID,
+    run_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await verify_conversation_access(
+        db,
+        current_user.id,
+        thread_id,
+    )
+
+    try:
+        approvals = await request.app.state.agent_protocol_service.list_approvals(
+            thread_id=thread_id,
+            run_id=run_id,
+            user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    return PendingApprovalsResponse(approvals=approvals)
+
+
+@router.post(
+    "/threads/{thread_id}/runs/{run_id}/approvals/{approval_id}",
+    response_model=ToolApprovalResponse,
+)
+async def resolve_run_approval(
+    thread_id: UUID,
+    run_id: UUID,
+    approval_id: UUID,
+    payload: ApprovalDecisionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    await verify_conversation_access(
+        db,
+        current_user.id,
+        thread_id,
+    )
+
+    try:
+        return await request.app.state.agent_protocol_service.resolve_approval(
+            thread_id=thread_id,
+            run_id=run_id,
+            approval_id=approval_id,
+            user_id=current_user.id,
+            decision=payload.decision,
+            message=payload.message,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        if detail in {"Run not found", "Approval not found"}:
+            status_code = status.HTTP_404_NOT_FOUND
+        elif detail in {
+            "Invalid approval decision",
+            "An answer is required",
+            "The approval message is too long",
+            "This decision is not allowed for this tool",
+        }:
+            status_code = status.HTTP_400_BAD_REQUEST
+        else:
+            status_code = status.HTTP_409_CONFLICT
+        raise HTTPException(
+            status_code=status_code,
+            detail=detail,
+        ) from exc
 
 
 @router.post(
