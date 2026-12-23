@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from modules.chat.router import router as chat_router
 from modules.authentication.router import router as auth_router
 from modules.conversations.router import router as conversations_router
@@ -21,6 +22,13 @@ from modules.runs.manager import RunManager
 
 from modules.agent_protocol.router import router as agent_protocol_router
 from modules.runs.router import router as runs_router
+from modules.outbox.handlers import build_outbox_dispatcher
+from modules.outbox.worker import OutboxWorker
+from modules.runs.recovery import RunRecoveryWorker
+from modules.idempotency.service import (
+    IdempotencyConflictError,
+    IdempotencyInProgressError,
+)
 
 
 @asynccontextmanager
@@ -54,12 +62,61 @@ async def lifespan(app: FastAPI):
                 app.state.event_broker,
                 checkpointer=checkpointer,
                 redis=redis_client,
+                outbox_enabled=True,
             )
 
-            yield
+            outbox_dispatcher = build_outbox_dispatcher(
+                agent_protocol_service=app.state.agent_protocol_service,
+                run_manager=app.state.run_manager,
+                event_broker=app.state.event_broker,
+                redis=redis_client,
+            )
+            outbox_worker = OutboxWorker(outbox_dispatcher)
+            app.state.outbox_dispatcher = outbox_dispatcher
+            app.state.outbox_worker = outbox_worker
+            outbox_worker.start()
+
+            run_recovery_worker = RunRecoveryWorker(
+                app.state.run_manager,
+                app.state.agent_protocol_service,
+            )
+            app.state.run_recovery_worker = run_recovery_worker
+            run_recovery_worker.start()
+
+            try:
+                yield
+            finally:
+                await run_recovery_worker.stop()
+                await outbox_worker.stop()
+                await app.state.run_manager.stop()
 
         finally:
             await redis_client.aclose()
+
+
+# Note: currently unreachable through execute_idempotent_request, which converts
+# these errors to HTTPException (with Retry-After header) in idempotency/http.py.
+# Kept as a safety net for any future direct callers that let them escape; if a
+# caller ever does, add the Retry-After header here to match http.py.
+async def idempotency_in_progress_handler(request, exc: IdempotencyInProgressError):
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "error_code": "idempotency_in_progress",
+            "retry_after": exc.retry_after_seconds,
+        },
+    )
+
+
+async def idempotency_conflict_handler(request, exc: IdempotencyConflictError):
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": str(exc),
+            "error_code": "idempotency_payload_mismatch",
+        },
+    )
 
 
 app = FastAPI(
@@ -68,6 +125,9 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+app.add_exception_handler(IdempotencyInProgressError, idempotency_in_progress_handler)
+app.add_exception_handler(IdempotencyConflictError, idempotency_conflict_handler)
 
 app.add_middleware(
     CORSMiddleware,

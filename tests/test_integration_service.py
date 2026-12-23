@@ -1243,6 +1243,7 @@ class OAuthCompletionDB:
         return SimpleNamespace(scalar_one_or_none=lambda: None)
 
 
+
 def scalar_result(value):
     return SimpleNamespace(scalar_one_or_none=lambda: value)
 
@@ -1257,8 +1258,19 @@ async def test_github_oauth_completion_verifies_and_persists_identity(monkeypatc
     integration_id = uuid4()
     attempt_id = uuid4()
     connection = SimpleNamespace(provider_account_id="42")
+    attempt = SimpleNamespace(
+        consumed_at=None,
+        callback_error=None,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
     claim_db = OAuthCompletionDB(
-        [scalar_result(connection), scalar_result(attempt_id)]
+        [
+            scalar_result(connection),
+            scalar_result(attempt_id),
+            scalar_result(attempt),
+        ]
     )
     finish_db = OAuthCompletionDB(
         [scalar_result(integration_id), scalar_result(None)]
@@ -1317,6 +1329,114 @@ async def test_github_oauth_completion_verifies_and_persists_identity(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_github_oauth_transient_error_after_callback_consumption_is_retryable(
+    monkeypatch,
+):
+    from datetime import datetime, timezone
+
+    user_id = uuid4()
+    integration_id = uuid4()
+    attempt_id = uuid4()
+    connection = SimpleNamespace(provider_account_id="42")
+    attempt = SimpleNamespace(
+        consumed_at=datetime.now(timezone.utc),
+        callback_error=None,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
+    claim_db = OAuthCompletionDB(
+        [
+            scalar_result(connection),
+            scalar_result(attempt_id),
+            scalar_result(attempt),
+        ]
+    )
+    release_db = OAuthCompletionDB([])
+    sessions = iter([claim_db, release_db])
+    monkeypatch.setattr(service, "AsyncSessionLocal", lambda: next(sessions))
+
+    class FakeStorage:
+        def __init__(self, **kwargs):
+            pass
+
+        async def get_tokens(self):
+            return OAuthToken(
+                access_token="fresh-access-token",
+                refresh_token="fresh-refresh-token",
+                token_type="Bearer",
+            )
+
+    monkeypatch.setattr(service, "DatabaseOAuthTokenStorage", FakeStorage)
+    monkeypatch.setattr(
+        service,
+        "get_github_user",
+        AsyncMock(side_effect=RuntimeError("transient network error")),
+    )
+
+    with pytest.raises(RuntimeError, match="transient network error"):
+        await service.complete_github_mcp_oauth(
+            user_id=user_id,
+            integration_id=integration_id,
+            attempt_id=attempt_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_github_oauth_transient_error_before_callback_consumption_is_retryable(
+    monkeypatch,
+):
+    user_id = uuid4()
+    integration_id = uuid4()
+    attempt_id = uuid4()
+    connection = SimpleNamespace(provider_account_id="42")
+    attempt = SimpleNamespace(
+        consumed_at=None,
+        callback_error=None,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
+    claim_db = OAuthCompletionDB(
+        [
+            scalar_result(connection),
+            scalar_result(attempt_id),
+            scalar_result(attempt),
+        ]
+    )
+    release_db = OAuthCompletionDB([])
+    sessions = iter([claim_db, release_db])
+    monkeypatch.setattr(service, "AsyncSessionLocal", lambda: next(sessions))
+
+    class FakeStorage:
+        def __init__(self, **kwargs):
+            pass
+
+        async def get_tokens(self):
+            return OAuthToken(
+                access_token="fresh-access-token",
+                refresh_token="fresh-refresh-token",
+                token_type="Bearer",
+            )
+
+    monkeypatch.setattr(service, "DatabaseOAuthTokenStorage", FakeStorage)
+
+    @asynccontextmanager
+    async def failing_mcp_session(**kwargs):
+        raise RuntimeError("transient handshake failure")
+        yield
+
+    monkeypatch.setattr(service, "create_github_mcp_session", failing_mcp_session)
+
+    with pytest.raises(RuntimeError, match="transient handshake failure"):
+        await service.complete_github_mcp_oauth(
+            user_id=user_id,
+            integration_id=integration_id,
+            attempt_id=attempt_id,
+        )
+
+
+@pytest.mark.asyncio
 async def test_github_reconnect_rejects_a_different_authenticated_account(
     monkeypatch,
 ):
@@ -1324,8 +1444,19 @@ async def test_github_reconnect_rejects_a_different_authenticated_account(
     integration_id = uuid4()
     attempt_id = uuid4()
     connection = SimpleNamespace(provider_account_id="42")
+    attempt = SimpleNamespace(
+        consumed_at=None,
+        callback_error=None,
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+    )
     claim_db = OAuthCompletionDB(
-        [scalar_result(connection), scalar_result(attempt_id)]
+        [
+            scalar_result(connection),
+            scalar_result(attempt_id),
+            scalar_result(attempt),
+        ]
     )
     failure_db = OAuthCompletionDB([])
     sessions = iter([claim_db, failure_db])

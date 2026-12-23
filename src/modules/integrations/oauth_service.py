@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.encryption import encrypt_credentials, decrypt_credentials
 from modules.integrations.models import IntegrationOAuthState, IntegrationConnection
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import select, update
 from db.session import AsyncSessionLocal
 import asyncio
 
@@ -200,78 +200,101 @@ OAUTH_ATTEMPT_TTL_MINUTES = 10
 async def create_mcp_oauth_attempt(
     user_id: UUID,
     integration_id: UUID,
+    *,
+    db: AsyncSession | None = None,
+    commit: bool = True,
 ) -> UUID:
     """
     Reuse an active OAuth attempt or create a new one.
     Serialize attempt creation using the integration row lock.
     """
+    if db is None:
+        async with AsyncSessionLocal() as session:
+            return await _create_mcp_oauth_attempt_in_session(
+                session,
+                user_id,
+                integration_id,
+                commit=commit,
+            )
+    return await _create_mcp_oauth_attempt_in_session(
+        db,
+        user_id,
+        integration_id,
+        commit=commit,
+    )
+
+
+async def _create_mcp_oauth_attempt_in_session(
+    db: AsyncSession,
+    user_id: UUID,
+    integration_id: UUID,
+    *,
+    commit: bool,
+) -> UUID:
     now = datetime.now(timezone.utc)
 
     if not settings.github_oauth_callback_url:
         raise RuntimeError("GitHub OAuth callback URL is not configured")
 
-    async with AsyncSessionLocal() as db:
-        # Lock the integration row to prevent concurrent attempt creation.
-        result = await db.execute(
-            select(IntegrationConnection)
-            .where(
-                IntegrationConnection.id == integration_id,
-                IntegrationConnection.user_id == user_id,
-                IntegrationConnection.provider == "github",
-            )
-            .with_for_update()
+    # Lock the integration row to prevent concurrent attempt creation.
+    result = await db.execute(
+        select(IntegrationConnection)
+        .where(
+            IntegrationConnection.id == integration_id,
+            IntegrationConnection.user_id == user_id,
+            IntegrationConnection.provider == "github",
         )
+        .with_for_update()
+    )
 
-        connection = result.scalar_one_or_none()
+    connection = result.scalar_one_or_none()
 
-        if connection is None or connection.status not in {
-            "pending",
-            "reauthorization_required",
-        }:
-            raise ValueError("GitHub integration is not awaiting authorization")
+    if connection is None or connection.status not in {
+        "pending",
+        "reauthorization_required",
+    }:
+        raise ValueError("GitHub integration is not awaiting authorization")
 
-        # Reuse an unexpired attempt that is still waiting for callback,
-        # or whose callback has been consumed but OAuth verification is running.
-        active_attempt_query = (
-            select(IntegrationOAuthState)
-            .where(
-                IntegrationOAuthState.user_id == user_id,
-                IntegrationOAuthState.integration_id == integration_id,
-                IntegrationOAuthState.provider == "github",
-                IntegrationOAuthState.expires_at > now,
-                or_(
-                    IntegrationOAuthState.consumed_at.is_(None),
-                    and_(
-                        IntegrationOAuthState.orchestration_started_at.is_not(None),
-                        IntegrationOAuthState.callback_error.is_(None),
-                    ),
-                ),
-            )
-            .order_by(IntegrationOAuthState.created_at.desc())
-            .limit(1)
+    # Reuse an unexpired attempt that is still waiting for callback,
+    # or whose callback has been consumed but OAuth verification is running.
+    active_attempt_query = (
+        select(IntegrationOAuthState)
+        .where(
+            IntegrationOAuthState.user_id == user_id,
+            IntegrationOAuthState.integration_id == integration_id,
+            IntegrationOAuthState.provider == "github",
+            IntegrationOAuthState.expires_at > now,
+            IntegrationOAuthState.consumed_at.is_(None),
+            IntegrationOAuthState.callback_error.is_(None),
         )
+        .order_by(IntegrationOAuthState.created_at.desc())
+        .limit(1)
+    )
 
-        result = await db.execute(active_attempt_query)
-        existing_attempt = result.scalar_one_or_none()
+    result = await db.execute(active_attempt_query)
+    existing_attempt = result.scalar_one_or_none()
 
-        if existing_attempt is not None:
-            attempt_id = existing_attempt.id
+    if existing_attempt is not None:
+        attempt_id = existing_attempt.id
+        if commit:
             await db.rollback()
-            return attempt_id
+        return attempt_id
 
-        attempt = IntegrationOAuthState(
-            user_id=user_id,
-            integration_id=integration_id,
-            provider="github",
-            redirect_uri=settings.github_oauth_callback_url,
-            expires_at=now + timedelta(minutes=OAUTH_ATTEMPT_TTL_MINUTES),
-        )
+    attempt = IntegrationOAuthState(
+        user_id=user_id,
+        integration_id=integration_id,
+        provider="github",
+        redirect_uri=settings.github_oauth_callback_url,
+        expires_at=now + timedelta(minutes=OAUTH_ATTEMPT_TTL_MINUTES),
+    )
 
-        db.add(attempt)
+    db.add(attempt)
+    if commit:
         await db.commit()
         await db.refresh(attempt)
-
-        return attempt.id
+    else:
+        await db.flush()
+    return attempt.id
 
 
 async def save_mcp_authorization_url(

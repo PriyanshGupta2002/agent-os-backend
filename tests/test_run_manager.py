@@ -1,4 +1,5 @@
 import asyncio
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -300,3 +301,190 @@ async def test_cancel_run_cancels_background_task(
     assert cancelled.finished_at is not None
     assert run.id not in manager._tasks
     assert await manager.get_active_run(conversation_id) is None
+
+
+# ---------------------------------------------------------------------------
+# Durable execution ownership and recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_claim_pending_persists_execution_ownership_and_stale_recovery(
+    mock_run_manager_db,
+    conversation_id,
+):
+    manager = RunManager(owner_id="worker-1", lease_seconds=30)
+    run = await manager.create_run(conversation_id)
+    payload = {
+        "run_id": str(run.id),
+        "thread_id": str(conversation_id),
+        "message": "Hello",
+        "user_id": str(uuid4()),
+        "request_id": "req-1",
+    }
+
+    claimed = await manager.claim_pending_run_for_execution(
+        run.id,
+        execution_payload=payload,
+    )
+
+    assert claimed is not None
+    assert claimed.status == RunStatus.RUNNING.value
+    assert claimed.execution_owner == "worker-1"
+    assert claimed.execution_attempt == 1
+    assert claimed.execution_payload == payload
+    assert claimed.execution_lease_expires_at is not None
+
+    assert (
+        await manager.claim_stale_runs(
+            now=claimed.execution_lease_expires_at - timedelta(seconds=1)
+        )
+        == []
+    )
+
+    recovery_manager = RunManager(owner_id="worker-2", lease_seconds=30)
+    recovered = await recovery_manager.claim_stale_runs(
+        now=claimed.execution_lease_expires_at + timedelta(seconds=1)
+    )
+
+    assert len(recovered) == 1
+    assert recovered[0].execution_owner == "worker-2"
+    assert recovered[0].execution_attempt == 2
+    assert recovered[0].execution_payload == payload
+
+    stale_completion = await manager.complete_run(
+        run.id,
+        owner_id="worker-1",
+        attempt=1,
+    )
+    assert stale_completion.status == RunStatus.RUNNING.value
+
+    completed = await recovery_manager.complete_run(
+        run.id,
+        owner_id="worker-2",
+        attempt=2,
+    )
+    assert completed.status == RunStatus.COMPLETED.value
+    assert completed.execution_owner is None
+    assert completed.execution_payload is None
+
+
+@pytest.mark.asyncio
+async def test_renew_execution_lease_rejects_stale_owner(
+    mock_run_manager_db,
+    conversation_id,
+):
+    manager = RunManager(owner_id="worker-1", lease_seconds=30)
+    run = await manager.create_run(conversation_id)
+    claimed = await manager.claim_pending_run_for_execution(run.id)
+
+    assert await manager.renew_execution_lease(
+        run.id,
+        owner_id="worker-1",
+        attempt=claimed.execution_attempt,
+    )
+    assert not await manager.renew_execution_lease(
+        run.id,
+        owner_id="worker-2",
+        attempt=claimed.execution_attempt,
+    )
+
+
+@pytest.mark.asyncio
+async def test_graceful_shutdown_releases_lease_without_cancelling_run(
+    mock_run_manager_db,
+    conversation_id,
+):
+    manager = RunManager(
+        owner_id="worker-1",
+        lease_seconds=30,
+        heartbeat_interval_seconds=60,
+    )
+    run = await manager.create_run(conversation_id)
+    payload = {
+        "run_id": str(run.id),
+        "thread_id": str(conversation_id),
+        "message": "Hello",
+        "user_id": str(uuid4()),
+        "request_id": "req-shutdown",
+    }
+    claimed = await manager.claim_pending_run_for_execution(
+        run.id,
+        execution_payload=payload,
+    )
+    started = asyncio.Event()
+
+    async def execution():
+        started.set()
+        await asyncio.Event().wait()
+
+    task = await manager.schedule_started_run(
+        run.id,
+        execution,
+        owner_id=claimed.execution_owner,
+        attempt=claimed.execution_attempt,
+    )
+    await started.wait()
+
+    await manager.stop(timeout=0.01)
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stored = await manager.get_run(run.id)
+    assert stored.status == RunStatus.RUNNING.value
+    assert stored.execution_owner is None
+    assert stored.execution_payload == payload
+
+    recovered = await RunManager(owner_id="worker-2").claim_stale_runs(
+        now=stored.execution_lease_expires_at + timedelta(seconds=1)
+    )
+    assert len(recovered) == 1
+    assert recovered[0].execution_owner == "worker-2"
+
+
+@pytest.mark.asyncio
+async def test_cancel_pending_run_marks_cancelled(
+    mock_run_manager_db,
+    conversation_id,
+):
+    manager = RunManager()
+    run = await manager.create_run(conversation_id)
+
+    cancelled = await manager.cancel_run(run.id)
+
+    assert cancelled.status == RunStatus.CANCELLED.value
+    assert await manager.get_active_run(conversation_id) is None
+
+
+@pytest.mark.asyncio
+async def test_second_recovery_worker_cannot_reclaim_leased_stale_run(
+    mock_run_manager_db,
+    conversation_id,
+):
+    from datetime import datetime, timezone
+
+    from sqlalchemy import update
+
+    from modules.runs import manager as run_manager_module
+    from modules.runs.models import Run
+
+    manager = RunManager(owner_id="dead-worker", lease_seconds=30)
+    run = await manager.create_run(conversation_id)
+    await manager.claim_pending_run_for_execution(run.id)
+    stale_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    async with run_manager_module.AsyncSessionLocal() as db:
+        await db.execute(
+            update(Run)
+            .where(Run.id == run.id)
+            .values(execution_lease_expires_at=stale_at)
+        )
+        await db.commit()
+
+    now = datetime.now(timezone.utc)
+    first = await RunManager(owner_id="worker-1").claim_stale_runs(now=now)
+    second = await RunManager(owner_id="worker-2").claim_stale_runs(now=now)
+
+    assert len(first) == 1
+    assert first[0].id == run.id
+    assert second == []

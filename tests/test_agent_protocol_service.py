@@ -1129,3 +1129,87 @@ async def test_resolve_approval_requires_answer_for_respond(
             decision="respond",
             message="   ",
         )
+
+
+@pytest.mark.asyncio
+async def test_execute_streams_ephemeral_events_directly_and_durable_through_outbox(
+    monkeypatch,
+    mock_message_persistence,
+):
+    from modules.outbox.protocol import is_durable_protocol_event
+
+    class FakeOutboxSession:
+        def __init__(self):
+            self.commits = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            return False
+
+        async def commit(self):
+            self.commits += 1
+
+        async def get(self, model, key):
+            return None
+
+    sessions = []
+
+    def session_factory():
+        session = FakeOutboxSession()
+        sessions.append(session)
+        return session
+
+    enqueued = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.AsyncSessionLocal",
+        session_factory,
+    )
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.enqueue_protocol_event",
+        enqueued,
+    )
+
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
+        for index in range(5):
+            yield {"type": "token", "content": f"token-{index}"}
+        yield {"type": "done"}
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.stream_chat",
+        fake_stream_chat,
+    )
+
+    broker = FakeEventBroker()
+    service = AgentProtocolService(
+        agent=object(),
+        run_manager=FakeRunManager(),
+        event_broker=broker,
+        outbox_enabled=True,
+    )
+
+    await service._execute(
+        run_id=uuid4(),
+        thread_id=str(uuid4()),
+        message="Stream tokens",
+        user_id=uuid4(),
+    )
+
+    token_events = [
+        event
+        for event in broker.events
+        if event.method == "messages"
+        and event.params.data.get("event") == "content-block-delta"
+    ]
+    assert len(token_events) == 5
+    assert enqueued.await_count == 2
+    durable_events = [
+        call.kwargs["event"] for call in enqueued.await_args_list
+    ]
+    assert all(is_durable_protocol_event(event) for event in durable_events)
+    assert {
+        event.params.data.get("type") or event.params.data.get("event")
+        for event in durable_events
+    } == {"activity_end", "completed"}
+    assert [session.commits for session in sessions if session.commits] == [1, 1]

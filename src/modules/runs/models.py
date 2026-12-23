@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func, Index, text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func, Index, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -56,6 +56,32 @@ class Run(Base):
         Text,
         nullable=True,
     )
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    execution_owner: Mapped[str | None] = mapped_column(
+        String(200),
+        nullable=True,
+    )
+    execution_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    execution_heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    execution_attempt: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    execution_payload: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+    )
 
     __table_args__ = (
         Index(
@@ -65,6 +91,11 @@ class Run(Base):
             postgresql_where=text(
                 "status IN ('pending', 'running', 'waiting_approval')"
             ),
+        ),
+        Index(
+            "ix_runs_execution_lease",
+            "status",
+            "execution_lease_expires_at",
         ),
     )
 

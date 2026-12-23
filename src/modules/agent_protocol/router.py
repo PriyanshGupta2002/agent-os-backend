@@ -15,6 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.session import get_db
 from modules.authentication.dependencies import get_current_user
 from modules.authentication.models import User
+from modules.authentication.rate_limit import rate_limit_by_user
+from modules.idempotency.http import execute_idempotent_request
 from modules.conversations.services import (
     get_conversation,
     ConversationNotFoundError,
@@ -61,6 +63,13 @@ async def start_run(
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _rate_limit: None = Depends(
+        rate_limit_by_user(
+            "agent_protocol.run.start",
+            limit=20,
+            window_seconds=60,
+        )
+    ),
 ):
     await verify_conversation_access(
         db,
@@ -68,23 +77,47 @@ async def start_run(
         thread_id,
     )
 
-    try:
-        run_id = await request.app.state.agent_protocol_service.start_run(
-            thread_id=str(thread_id),
-            input_data=payload.params.input,
-            user_id=current_user.id,
-            request_id=request.headers.get("x-request-id"),
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=str(exc),
-        ) from exc
+    async def execute_start_run() -> CommandSuccessResponse:
+        idempotency_key = request.headers.get("idempotency-key")
+        service_kwargs = {}
+        if idempotency_key is not None and idempotency_key.strip():
+            service_kwargs = {"db": db, "commit": False}
+        try:
+            run_id = await request.app.state.agent_protocol_service.start_run(
+                thread_id=str(thread_id),
+                input_data=payload.params.input,
+                user_id=current_user.id,
+                request_id=request.headers.get("x-request-id"),
+                **service_kwargs,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=str(exc),
+            ) from exc
 
-    return CommandSuccessResponse(
-        id=payload.id,
-        result=RunStartResult(
-            run_id=str(run_id),
+        return CommandSuccessResponse(
+            id=payload.id,
+            result=RunStartResult(
+                run_id=str(run_id),
+            ),
+        )
+
+    return await execute_idempotent_request(
+        request=request,
+        user_id=current_user.id,
+        scope="agent_protocol.run.start",
+        request_payload={
+            "thread_id": str(thread_id),
+            "body": payload.model_dump(mode="json"),
+        },
+        status_code=status.HTTP_202_ACCEPTED,
+        execute=execute_start_run,
+        resource_id_resolver=lambda response: response.result.run_id,
+        **(
+            {"db": db}
+            if request.headers.get("idempotency-key", "").strip()
+            else {}
         ),
     )
 
@@ -207,6 +240,13 @@ async def resolve_run_approval(
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _rate_limit: None = Depends(
+        rate_limit_by_user(
+            "agent_protocol.approval.resolve",
+            limit=30,
+            window_seconds=60,
+        )
+    ),
 ):
     await verify_conversation_access(
         db,
@@ -214,32 +254,58 @@ async def resolve_run_approval(
         thread_id,
     )
 
-    try:
-        return await request.app.state.agent_protocol_service.resolve_approval(
-            thread_id=thread_id,
-            run_id=run_id,
-            approval_id=approval_id,
-            user_id=current_user.id,
-            decision=payload.decision,
-            message=payload.message,
-        )
-    except ValueError as exc:
-        detail = str(exc)
-        if detail in {"Run not found", "Approval not found"}:
-            status_code = status.HTTP_404_NOT_FOUND
-        elif detail in {
-            "Invalid approval decision",
-            "An answer is required",
-            "The approval message is too long",
-            "This decision is not allowed for this tool",
-        }:
-            status_code = status.HTTP_400_BAD_REQUEST
-        else:
-            status_code = status.HTTP_409_CONFLICT
-        raise HTTPException(
-            status_code=status_code,
-            detail=detail,
-        ) from exc
+    async def execute_resolve_approval() -> ToolApprovalResponse:
+        idempotency_key = request.headers.get("idempotency-key")
+        service_kwargs = {}
+        if idempotency_key is not None and idempotency_key.strip():
+            service_kwargs = {"db": db, "commit": False}
+        try:
+            return await request.app.state.agent_protocol_service.resolve_approval(
+                thread_id=thread_id,
+                run_id=run_id,
+                approval_id=approval_id,
+                user_id=current_user.id,
+                decision=payload.decision,
+                message=payload.message,
+                **service_kwargs,
+            )
+        except ValueError as exc:
+            detail = str(exc)
+            if detail in {"Run not found", "Approval not found"}:
+                status_code = status.HTTP_404_NOT_FOUND
+            elif detail in {
+                "Invalid approval decision",
+                "An answer is required",
+                "The approval message is too long",
+                "This decision is not allowed for this tool",
+            }:
+                status_code = status.HTTP_400_BAD_REQUEST
+            else:
+                status_code = status.HTTP_409_CONFLICT
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail,
+            ) from exc
+
+    return await execute_idempotent_request(
+        request=request,
+        user_id=current_user.id,
+        scope="agent_protocol.approval.resolve",
+        request_payload={
+            "thread_id": str(thread_id),
+            "run_id": str(run_id),
+            "approval_id": str(approval_id),
+            "body": payload.model_dump(mode="json"),
+        },
+        status_code=status.HTTP_200_OK,
+        execute=execute_resolve_approval,
+        resource_id_resolver=lambda response: response.approval_id,
+        **(
+            {"db": db}
+            if request.headers.get("idempotency-key", "").strip()
+            else {}
+        ),
+    )
 
 
 @router.post(
@@ -252,6 +318,13 @@ async def cancel_run(
     request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _rate_limit: None = Depends(
+        rate_limit_by_user(
+            "agent_protocol.run.cancel",
+            limit=20,
+            window_seconds=60,
+        )
+    ),
 ):
     await verify_conversation_access(
         db,
@@ -259,20 +332,49 @@ async def cancel_run(
         thread_id,
     )
 
-    try:
-        await request.app.state.agent_protocol_service.cancel_run(
-            thread_id=str(thread_id),
-            run_id=run_id,
-        )
-    except ValueError as exc:
-        status_code = (
-            status.HTTP_404_NOT_FOUND
-            if str(exc) == "Run not found"
-            else status.HTTP_409_CONFLICT
-        )
-        raise HTTPException(
-            status_code=status_code,
-            detail=str(exc),
-        ) from exc
+    async def execute_cancel_run() -> CancelRunResponse:
+        idempotency_key = request.headers.get("idempotency-key")
+        service_kwargs = {}
+        if idempotency_key is not None and idempotency_key.strip():
+            service_kwargs = {"db": db, "commit": False}
+        try:
+            await request.app.state.agent_protocol_service.cancel_run(
+                thread_id=str(thread_id),
+                run_id=run_id,
+                **service_kwargs,
+            )
+        except ValueError as exc:
+            status_code = (
+                status.HTTP_404_NOT_FOUND
+                if str(exc) == "Run not found"
+                else status.HTTP_409_CONFLICT
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail=str(exc),
+            ) from exc
 
-    return CancelRunResponse()
+        return CancelRunResponse()
+
+    return await execute_idempotent_request(
+        request=request,
+        user_id=current_user.id,
+        scope="agent_protocol.run.cancel",
+        request_payload={
+            "thread_id": str(thread_id),
+            "run_id": str(run_id),
+        },
+        status_code=status.HTTP_200_OK,
+        execute=execute_cancel_run,
+        resource_id_resolver=lambda _: run_id,
+        **(
+            {
+                "db": db,
+                "after_commit": lambda _: request.app.state.agent_protocol_service.signal_local_cancel(
+                    run_id
+                ),
+            }
+            if request.headers.get("idempotency-key", "").strip()
+            else {}
+        ),
+    )

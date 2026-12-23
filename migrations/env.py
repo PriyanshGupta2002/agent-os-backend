@@ -17,6 +17,8 @@ from modules.conversations.models import Conversation
 from modules.chat.models import Message
 from modules.runs.models import Run, ToolApproval
 from modules.integrations.models import IntegrationConnection, IntegrationOAuthState
+from modules.idempotency.models import IdempotencyKey
+from modules.outbox.models import OutboxEvent
 
 from core.config import settings
 from db.base import Base
