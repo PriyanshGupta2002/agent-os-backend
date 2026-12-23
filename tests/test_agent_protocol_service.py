@@ -1132,6 +1132,371 @@ async def test_resolve_approval_requires_answer_for_respond(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decision", "expected_status"),
+    [("approve", "approved"), ("reject", "rejected")],
+)
+async def test_resolve_approval_transactional_session_after_rollback(
+    monkeypatch,
+    approval_context,
+    decision,
+    expected_status,
+):
+    # Regression (MissingGreenlet): the transactional/idempotent-HTTP path
+    # passes the request session into resolve_approval, which rolls it back
+    # before building the agent. Rollback expires ORM state, so reading
+    # approval.interrupt_id afterwards used to trigger an implicit lazy load
+    # and raise sqlalchemy.exc.MissingGreenlet (HTTP 500).
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    approval_id = approvals[0].approval_id
+
+    async with AsyncSessionLocal() as db:
+        resolved = await service.resolve_approval(
+            thread_id=conversation_id,
+            run_id=run.id,
+            approval_id=approval_id,
+            user_id=user_id,
+            decision=decision,
+            db=db,
+            commit=False,
+        )
+        assert resolved.status == expected_status
+        assert resolved.approval_id == approval_id
+        assert resolved.arguments["title"] == "Bug"
+        await db.rollback()
+
+    # Rolled back: the row is untouched and still pending.
+    async with AsyncSessionLocal() as db:
+        row = await db.get(ToolApproval, approval_id)
+        assert row is not None
+        assert row.status == "pending"
+        assert row.interrupt_id == interrupt.id
+
+
+@pytest.mark.asyncio
+async def test_resolve_approval_transactional_duplicate_and_conflict(
+    monkeypatch,
+    approval_context,
+):
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        _interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    approval_id = approvals[0].approval_id
+
+    from sqlalchemy import delete
+
+    from modules.outbox.models import OutboxEvent
+
+    try:
+        async with AsyncSessionLocal() as db:
+            resolved = await service.resolve_approval(
+                thread_id=conversation_id,
+                run_id=run.id,
+                approval_id=approval_id,
+                user_id=user_id,
+                decision="approve",
+                db=db,
+                commit=True,
+            )
+            assert resolved.status == "approved"
+
+        # Duplicate idempotent request: same decision returns the
+        # already-resolved approval instead of erroring or re-resuming.
+        async with AsyncSessionLocal() as db:
+            again = await service.resolve_approval(
+                thread_id=conversation_id,
+                run_id=run.id,
+                approval_id=approval_id,
+                user_id=user_id,
+                decision="approve",
+                db=db,
+                commit=False,
+            )
+            assert again.status == "approved"
+            await db.rollback()
+
+        # Conflicting decision on a resolved approval is rejected and the
+        # stored decision is unchanged (rollback path).
+        async with AsyncSessionLocal() as db:
+            with pytest.raises(ValueError, match="no longer pending"):
+                await service.resolve_approval(
+                    thread_id=conversation_id,
+                    run_id=run.id,
+                    approval_id=approval_id,
+                    user_id=user_id,
+                    decision="reject",
+                    db=db,
+                    commit=False,
+                )
+            await db.rollback()
+
+        async with AsyncSessionLocal() as db:
+            row = await db.get(ToolApproval, approval_id)
+            assert row is not None
+            assert row.status == "approved"
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                delete(OutboxEvent).where(
+                    OutboxEvent.dedupe_key.in_(
+                        [
+                            f"approval:{approval_id}:approval_resolved",
+                            f"run.resume:{run.id}:{approval_id}",
+                        ]
+                    )
+                )
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_resolve_approval_preserves_idempotency_claim_in_caller_transaction(
+    monkeypatch,
+    approval_context,
+):
+    # Regression: resolve_approval used to end its validation read with a
+    # full db.rollback(). In the idempotent HTTP path the caller owns the
+    # transaction (the idempotency claim row was inserted in it, uncommitted,
+    # via a released savepoint), so the rollback discarded the claim.
+    # complete_idempotent_request then updated zero rows and the HTTP layer
+    # raised RuntimeError("Idempotency request could not be completed
+    # atomically") -> HTTP 500, rolling back the approval resolution too.
+    # Uses a real AsyncSessionLocal session: the savepoint-joined test
+    # factory would mask a full rollback.
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        _interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    approval_id = approvals[0].approval_id
+
+    from sqlalchemy import delete
+
+    from modules.idempotency.models import IdempotencyKey
+    from modules.idempotency.service import (
+        begin_idempotent_request,
+        complete_idempotent_request,
+    )
+    from modules.outbox.models import OutboxEvent
+
+    scope = "agent_protocol.approval.resolve"
+    key = f"approval-resolve-{uuid4()}"
+    request_payload = {
+        "thread_id": str(conversation_id),
+        "run_id": str(run.id),
+        "approval_id": str(approval_id),
+        "body": {"decision": "approve", "message": None},
+    }
+    handle = None
+    try:
+        async with AsyncSessionLocal() as db:
+            handle = await begin_idempotent_request(
+                user_id=user_id,
+                scope=scope,
+                key=key,
+                request_payload=request_payload,
+                db=db,
+            )
+            assert handle.active is True
+            assert handle.record_id is not None
+
+            resolved = await service.resolve_approval(
+                thread_id=conversation_id,
+                run_id=run.id,
+                approval_id=approval_id,
+                user_id=user_id,
+                decision="approve",
+                db=db,
+                commit=False,
+            )
+            assert resolved.status == "approved"
+
+            # The claim row must still exist in this transaction.
+            completed = await complete_idempotent_request(
+                handle,
+                status_code=200,
+                response_body={"status": resolved.status},
+                resource_id=approval_id,
+                db=db,
+            )
+            assert completed is True
+            await db.commit()
+
+        async with AsyncSessionLocal() as db:
+            row = await db.get(ToolApproval, approval_id)
+            assert row is not None
+            assert row.status == "approved"
+
+            # A duplicate request with the same key/payload replays.
+            replay = await begin_idempotent_request(
+                user_id=user_id,
+                scope=scope,
+                key=key,
+                request_payload=request_payload,
+                db=db,
+            )
+            assert replay.active is False
+            assert replay.replay is not None
+            assert replay.replay.response_body == {"status": "approved"}
+            await db.rollback()
+    finally:
+        async with AsyncSessionLocal() as db:
+            if handle is not None and handle.record_id is not None:
+                await db.execute(
+                    delete(IdempotencyKey).where(
+                        IdempotencyKey.id == handle.record_id
+                    )
+                )
+            await db.execute(
+                delete(OutboxEvent).where(
+                    OutboxEvent.dedupe_key.in_(
+                        [
+                            f"approval:{approval_id}:approval_resolved",
+                            f"run.resume:{run.id}:{approval_id}",
+                        ]
+                    )
+                )
+            )
+            await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_resolve_approval_transactional_expired_approval(
+    monkeypatch,
+    approval_context,
+):
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        _interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    approval_id = approvals[0].approval_id
+
+    async with AsyncSessionLocal() as db:
+        row = await db.get(ToolApproval, approval_id)
+        assert row is not None
+        row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        await db.commit()
+
+    async with AsyncSessionLocal() as db:
+        resolved = await service.resolve_approval(
+            thread_id=conversation_id,
+            run_id=run.id,
+            approval_id=approval_id,
+            user_id=user_id,
+            decision="approve",
+            db=db,
+            commit=False,
+        )
+        assert resolved.status == "expired"
+        await db.rollback()
+
+
+@pytest.mark.asyncio
+async def test_resolve_approval_transactional_stale_interrupt_rolls_back(
+    monkeypatch,
+    approval_context,
+):
+    (
+        service,
+        _manager,
+        _broker,
+        run,
+        _tool,
+        _interrupt,
+        _stream_calls,
+        user_id,
+        conversation_id,
+    ) = await prepare_paused_run(monkeypatch, approval_context)
+
+    approvals = await service.list_approvals(
+        thread_id=conversation_id,
+        run_id=run.id,
+        user_id=user_id,
+    )
+    approval_id = approvals[0].approval_id
+
+    # Persisted interrupt no longer matches the paused LangGraph interrupt.
+    async with AsyncSessionLocal() as db:
+        row = await db.get(ToolApproval, approval_id)
+        assert row is not None
+        row.interrupt_id = "stale-interrupt-id"
+        await db.commit()
+
+    async with AsyncSessionLocal() as db:
+        with pytest.raises(ValueError, match="stale or no longer matches"):
+            await service.resolve_approval(
+                thread_id=conversation_id,
+                run_id=run.id,
+                approval_id=approval_id,
+                user_id=user_id,
+                decision="approve",
+                db=db,
+                commit=False,
+            )
+        await db.rollback()
+
+    async with AsyncSessionLocal() as db:
+        row = await db.get(ToolApproval, approval_id)
+        assert row is not None
+        assert row.status == "pending"
+
+
+@pytest.mark.asyncio
 async def test_execute_streams_ephemeral_events_directly_and_durable_through_outbox(
     monkeypatch,
     mock_message_persistence,

@@ -119,23 +119,52 @@ def summarize_tool(provider: str, tool_name: str) -> str:
     )
 
 
-def approval_response(approval: ToolApproval) -> ToolApprovalResponse:
+def _approval_snapshot(approval: ToolApproval) -> dict[str, Any]:
+    # Capture plain values while the session/transaction is active. A later
+    # rollback expires all ORM state in the session (expire_on_commit=False
+    # only covers commit), and expired attributes cannot be lazily loaded
+    # from async code without a greenlet (MissingGreenlet).
+    return {
+        "id": approval.id,
+        "run_id": approval.run_id,
+        "conversation_id": approval.conversation_id,
+        "interrupt_id": approval.interrupt_id,
+        "tool_call_id": approval.tool_call_id,
+        "tool_alias": approval.tool_alias,
+        "provider": approval.provider,
+        "integration_name": approval.integration_name,
+        "tool_name": approval.tool_name,
+        "summary": approval.summary,
+        "arguments": approval.arguments,
+        "status": approval.status,
+        "created_at": approval.created_at,
+        "expires_at": approval.expires_at,
+    }
+
+
+def _approval_response_from_snapshot(
+    snapshot: dict[str, Any],
+) -> ToolApprovalResponse:
     return ToolApprovalResponse(
-        approval_id=approval.id,
-        run_id=approval.run_id,
-        conversation_id=approval.conversation_id,
-        provider=approval.provider,
-        integration_name=approval.integration_name,
-        tool_name=approval.tool_name,
-        summary=approval.summary,
-        arguments=sanitize_approval_arguments(approval.arguments),
+        approval_id=snapshot["id"],
+        run_id=snapshot["run_id"],
+        conversation_id=snapshot["conversation_id"],
+        provider=snapshot["provider"],
+        integration_name=snapshot["integration_name"],
+        tool_name=snapshot["tool_name"],
+        summary=snapshot["summary"],
+        arguments=sanitize_approval_arguments(snapshot["arguments"]),
         allowed_decisions=list(
-            allowed_decisions(approval.provider, approval.tool_name)
+            allowed_decisions(snapshot["provider"], snapshot["tool_name"])
         ),
-        status=approval.status,
-        created_at=approval.created_at,
-        expires_at=approval.expires_at,
+        status=snapshot["status"],
+        created_at=snapshot["created_at"],
+        expires_at=snapshot["expires_at"],
     )
+
+
+def approval_response(approval: ToolApproval) -> ToolApprovalResponse:
+    return _approval_response_from_snapshot(_approval_snapshot(approval))
 
 
 class AgentProtocolService:
@@ -806,7 +835,7 @@ class AgentProtocolService:
 
         async def _validate_approval(
             session: AsyncSession,
-        ) -> tuple[ToolApproval, bool]:
+        ) -> tuple[bool, dict[str, Any]]:
             result = await session.execute(
                 select(ToolApproval)
                 .where(ToolApproval.id == approval_id)
@@ -823,23 +852,33 @@ class AgentProtocolService:
             if decision not in allowed_decisions(approval.provider, approval.tool_name):
                 raise ValueError("This decision is not allowed for this tool")
             if approval.status == resolved_for_decision:
-                return approval, True
+                return True, _approval_snapshot(approval)
             if approval.status != "pending":
                 raise ValueError("Approval is no longer pending")
-            return approval, False
+            return False, _approval_snapshot(approval)
 
         if db is None:
             async with AsyncSessionLocal() as lookup_db:
-                approval, already_resolved = await _validate_approval(
+                already_resolved, approval_snapshot = await _validate_approval(
                     lookup_db
                 )
         else:
-            approval, already_resolved = await _validate_approval(db)
+            # Validate inside a savepoint and roll back only to it. The
+            # caller owns the outer transaction (the idempotency HTTP layer
+            # inserts its claim row in it before calling us), so a full
+            # rollback would discard that uncommitted work and idempotency
+            # completion would then update zero rows. The snapshot holds
+            # plain values, so expiring ORM state here is safe.
+            validation_savepoint = await db.begin_nested()
+            try:
+                already_resolved, approval_snapshot = await _validate_approval(
+                    db
+                )
+            finally:
+                await validation_savepoint.rollback()
         if already_resolved:
-            return approval_response(approval)
+            return _approval_response_from_snapshot(approval_snapshot)
 
-        if db is not None and hasattr(db, "rollback"):
-            await db.rollback()
         agent, _ = await self._build_agent(user_id)
         snapshot = await agent.aget_state(
             {"configurable": {"thread_id": str(thread_id)}}
@@ -849,21 +888,22 @@ class AgentProtocolService:
                 interrupt
                 for task in snapshot.tasks
                 for interrupt in task.interrupts
-                if interrupt.id == approval.interrupt_id
+                if interrupt.id == approval_snapshot["interrupt_id"]
             ),
             None,
         )
         if (
             matching_interrupt is None
             or not isinstance(matching_interrupt.value, dict)
-            or matching_interrupt.value.get("tool_call_id") != approval.tool_call_id
-            or matching_interrupt.value.get("name") != approval.tool_alias
-            or matching_interrupt.value.get("args") != approval.arguments
+            or matching_interrupt.value.get("tool_call_id")
+            != approval_snapshot["tool_call_id"]
+            or matching_interrupt.value.get("name") != approval_snapshot["tool_alias"]
+            or matching_interrupt.value.get("args") != approval_snapshot["arguments"]
         ):
             raise ValueError("Approval is stale or no longer matches the paused tool call")
 
         now = datetime.now(timezone.utc)
-        expired = approval.expires_at <= now
+        expired = approval_snapshot["expires_at"] <= now
         if expired:
             resolved_status = "expired"
             resume_decision: dict[str, Any] = {
@@ -882,7 +922,7 @@ class AgentProtocolService:
             resolved_status = "approved"
             resume_decision = {"type": "approve"}
 
-        interrupt_id = approval.interrupt_id
+        interrupt_id = approval_snapshot["interrupt_id"]
         event_type = (
             "approval_expired"
             if expired
@@ -913,10 +953,10 @@ class AgentProtocolService:
             if locked_approval is None:
                 raise ValueError("Approval not found")
             if (
-                locked_approval.interrupt_id != approval.interrupt_id
-                or locked_approval.tool_call_id != approval.tool_call_id
-                or locked_approval.tool_alias != approval.tool_alias
-                or locked_approval.arguments != approval.arguments
+                locked_approval.interrupt_id != approval_snapshot["interrupt_id"]
+                or locked_approval.tool_call_id != approval_snapshot["tool_call_id"]
+                or locked_approval.tool_alias != approval_snapshot["tool_alias"]
+                or locked_approval.arguments != approval_snapshot["arguments"]
             ):
                 raise ValueError("Approval is stale or no longer matches the paused tool call")
             if locked_approval.status != "pending":
