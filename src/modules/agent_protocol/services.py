@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -12,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.guardrails import SECRET_PATTERN, ToolPolicy, tool_policy
 from agents.supervisor import create_agent
+from core.config import settings
 from modules.integrations.tool_policy import allowed_decisions
 from db.session import AsyncSessionLocal
 from modules.agent_protocol.event_normalizer import (
@@ -28,7 +30,7 @@ from modules.agent_protocol.event_normalizer import (
     normalize_tool_approval_event,
 )
 from modules.agent_protocol.redis_broker import RedisEventBroker
-from modules.agent_protocol.schemas import ToolApprovalResponse
+from modules.agent_protocol.schemas import ProtocolEvent, ToolApprovalResponse
 from modules.chat.services import save_message, stream_chat
 from modules.integrations.diagnostics import (
     log_integration_operation,
@@ -36,7 +38,18 @@ from modules.integrations.diagnostics import (
     set_integration_request_context,
 )
 from modules.integrations.service import build_user_integration_tools
+from modules.runs.execution import build_execution_payload
 from modules.runs.manager import RunManager, RunPaused, RunStatus
+from modules.outbox.events import (
+    RUN_CANCEL_EVENT,
+    RUN_EXECUTE_EVENT,
+    RUN_RESUME_EVENT,
+)
+from modules.outbox.protocol import (
+    enqueue_protocol_event,
+    is_durable_protocol_event,
+)
+from modules.outbox.store import enqueue_outbox_event
 from modules.runs.models import Run, ToolApproval
 
 logger = logging.getLogger(__name__)
@@ -133,12 +146,85 @@ class AgentProtocolService:
         event_broker: RedisEventBroker,
         checkpointer: Any = None,
         redis: Redis | None = None,
+        outbox_enabled: bool = False,
     ):
         self.agent = agent
         self.run_manager = run_manager
         self.event_broker = event_broker
         self.checkpointer = checkpointer
         self.redis = redis
+        self.outbox_enabled = outbox_enabled
+
+    def _build_approval_protocol_event(
+        self,
+        approval: ToolApproval,
+        *,
+        event_type: str,
+    ) -> ProtocolEvent:
+        status = {
+            "approval_required": "pending",
+            "approval_resolved": "approved",
+            "approval_answered": "answered",
+            "approval_rejected": "rejected",
+            "approval_expired": "expired",
+            "approval_cancelled": "cancelled",
+        }[event_type]
+        return normalize_tool_approval_event(
+            event_type,
+            run_id=str(approval.run_id),
+            approval_id=str(approval.id),
+            conversation_id=str(approval.conversation_id),
+            provider=approval.provider,
+            status=status,
+            integration_name=approval.integration_name,
+            tool_name=approval.tool_name,
+            summary=approval.summary,
+            arguments=sanitize_approval_arguments(approval.arguments),
+            allowed_decisions=allowed_decisions(
+                approval.provider,
+                approval.tool_name,
+            ),
+        )
+
+    async def _enqueue_approval_event(
+        self,
+        db: AsyncSession,
+        approval: ToolApproval,
+        *,
+        event_type: str,
+    ) -> None:
+        event = self._build_approval_protocol_event(
+            approval,
+            event_type=event_type,
+        )
+        await enqueue_protocol_event(
+            db,
+            thread_id=str(approval.conversation_id),
+            run_id=str(approval.run_id),
+            event=event,
+            dedupe_key=f"approval:{approval.id}:{event_type}",
+        )
+
+    async def _emit_event(
+        self,
+        thread_id: str,
+        event: ProtocolEvent,
+        run_id: str,
+        *,
+        dedupe_key: str | None = None,
+    ) -> None:
+        if not self.outbox_enabled or not is_durable_protocol_event(event):
+            await self.event_broker.publish(thread_id, event, run_id)
+            return
+        async with AsyncSessionLocal() as db:
+            await enqueue_protocol_event(
+                db,
+                thread_id=thread_id,
+                run_id=run_id,
+                event=event,
+                dedupe_key=dedupe_key,
+            )
+            await db.commit()
 
     async def start_run(
         self,
@@ -146,6 +232,9 @@ class AgentProtocolService:
         input_data: dict[str, Any],
         user_id: UUID,
         request_id: str | None = None,
+        *,
+        db: AsyncSession | None = None,
+        commit: bool = True,
     ) -> UUID:
         messages = input_data.get("messages", [])
         if not messages:
@@ -157,17 +246,50 @@ class AgentProtocolService:
         if len(message) > MAX_INPUT_CHARS:
             raise ValueError(f"Message exceeds {MAX_INPUT_CHARS} characters")
 
-        run = await self.run_manager.create_run(UUID(thread_id))
-        await self.run_manager.execute_run(
-            run.id,
-            lambda: self._execute(
+        effective_request_id = request_id or str(uuid4())
+        if db is None:
+            run = await self.run_manager.create_run(UUID(thread_id))
+            execution_payload = build_execution_payload(
                 run_id=run.id,
                 thread_id=thread_id,
                 message=message,
                 user_id=user_id,
-                request_id=request_id or str(uuid4()),
-            ),
+                request_id=effective_request_id,
+            )
+            await self.run_manager.execute_run(
+                run.id,
+                lambda: self._execute(
+                    run_id=run.id,
+                    thread_id=thread_id,
+                    message=message,
+                    user_id=user_id,
+                    request_id=effective_request_id,
+                ),
+                execution_payload=execution_payload,
+            )
+            return run.id
+
+        run = await self.run_manager.create_run(
+            UUID(thread_id),
+            db=db,
+            commit=False,
         )
+        await enqueue_outbox_event(
+            db,
+            dedupe_key=f"run.execute:{run.id}",
+            event_type=RUN_EXECUTE_EVENT,
+            aggregate_type="run",
+            aggregate_id=run.id,
+            payload={
+                "run_id": str(run.id),
+                "thread_id": thread_id,
+                "message": message,
+                "user_id": str(user_id),
+                "request_id": effective_request_id,
+            },
+        )
+        if commit:
+            await db.commit()
         return run.id
 
     async def _build_agent(self, user_id: UUID):
@@ -328,14 +450,22 @@ class AgentProtocolService:
                     )
                     .values(status=RunStatus.WAITING_APPROVAL.value)
                 )
+            if self.outbox_enabled:
+                for approval in created:
+                    await self._enqueue_approval_event(
+                        db,
+                        approval,
+                        event_type="approval_required",
+                    )
             await db.commit()
 
-        for approval in created:
-            await self._publish_approval_event(
-                thread_id,
-                approval,
-                event_type="approval_required",
-            )
+        if not self.outbox_enabled:
+            for approval in created:
+                await self._publish_approval_event(
+                    thread_id,
+                    approval,
+                    event_type="approval_required",
+                )
 
         return active
 
@@ -346,36 +476,24 @@ class AgentProtocolService:
         *,
         event_type: str,
     ) -> None:
-        status = {
-            "approval_required": "pending",
-            "approval_resolved": "approved",
-            "approval_answered": "answered",
-            "approval_rejected": "rejected",
-            "approval_expired": "expired",
-            "approval_cancelled": "cancelled",
-        }[event_type]
-        event = normalize_tool_approval_event(
-            event_type,
-            run_id=str(approval.run_id),
-            approval_id=str(approval.id),
-            conversation_id=str(approval.conversation_id),
-            provider=approval.provider,
-            status=status,
-            integration_name=approval.integration_name,
-            tool_name=approval.tool_name,
-            summary=approval.summary,
-            arguments=sanitize_approval_arguments(approval.arguments),
-            allowed_decisions=allowed_decisions(
-                approval.provider,
-                approval.tool_name,
-            ),
+        event = self._build_approval_protocol_event(
+            approval,
+            event_type=event_type,
         )
         try:
-            await self.event_broker.publish(
-                thread_id,
-                event,
-                str(approval.run_id),
-            )
+            if self.outbox_enabled:
+                await self._emit_event(
+                    thread_id,
+                    event,
+                    str(approval.run_id),
+                    dedupe_key=f"approval:{approval.id}:{event_type}",
+                )
+            else:
+                await self.event_broker.publish(
+                    thread_id,
+                    event,
+                    str(approval.run_id),
+                )
         except Exception as exc:
             logger.error(
                 "agent.approval.event_publish_failed approval_id=%s error_type=%s",
@@ -393,6 +511,35 @@ class AgentProtocolService:
             await db.commit()
         return full_content
 
+    def _is_locally_cancelled(self, run_id: UUID) -> bool:
+        checker = getattr(
+            self.run_manager,
+            "is_locally_cancel_requested",
+            None,
+        )
+        if checker is None:
+            return False
+        return bool(checker(run_id))
+
+    async def _ensure_not_cancelled(self, run_id: UUID) -> None:
+        if self._is_locally_cancelled(run_id):
+            raise asyncio.CancelledError()
+        checker = getattr(self.run_manager, "is_cancel_requested", None)
+        if checker is None:
+            return
+        try:
+            cancelled = await checker(run_id)
+        except TypeError:
+            return
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    def signal_local_cancel(self, run_id: UUID) -> bool:
+        signal = getattr(self.run_manager, "signal_local_cancel", None)
+        if signal is None:
+            return False
+        return bool(signal(run_id))
+
     async def _execute(
         self,
         *,
@@ -409,7 +556,9 @@ class AgentProtocolService:
         )
 
         try:
+            await self._ensure_not_cancelled(run_id)
             agent, tools = await self._build_agent(user_id)
+            await self._ensure_not_cancelled(run_id)
             if resume is None:
                 async with AsyncSessionLocal() as db:
                     await save_message(
@@ -418,18 +567,19 @@ class AgentProtocolService:
                         role="user",
                         content=message,
                     )
-                await self.event_broker.publish(
+                await self._emit_event(
                     thread_id,
                     normalize_message_start(create_message_id()),
                     str(run_id),
                 )
-                await self.event_broker.publish(
+                await self._emit_event(
                     thread_id,
                     normalize_content_block_start(),
                     str(run_id),
                 )
 
             content_chunks: list[str] = []
+            last_cancel_check = time.monotonic()
             async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
                 async for event in stream_chat(
                     agent=agent,
@@ -452,12 +602,21 @@ class AgentProtocolService:
                     else:
                         continue
 
-                    await self.event_broker.publish(
+                    if self._is_locally_cancelled(run_id):
+                        raise asyncio.CancelledError()
+                    if (
+                        time.monotonic() - last_cancel_check
+                        >= settings.run_cancel_poll_interval_seconds
+                    ):
+                        await self._ensure_not_cancelled(run_id)
+                        last_cancel_check = time.monotonic()
+                    await self._emit_event(
                         thread_id,
                         protocol_event,
                         str(run_id),
                     )
 
+            await self._ensure_not_cancelled(run_id)
             pending = await self._pending_interrupts(agent, thread_id, tools)
             new_content = "".join(content_chunks)
             if pending:
@@ -469,7 +628,7 @@ class AgentProtocolService:
                 )
                 if active_approvals:
                     await self._set_partial_response(run_id, new_content)
-                    await self.event_broker.publish(
+                    await self._emit_event(
                         thread_id,
                         normalize_run_lifecycle_event(
                             "waiting_approval",
@@ -494,22 +653,22 @@ class AgentProtocolService:
                     run.partial_response = None
                     await db.commit()
 
-            await self.event_broker.publish(
+            await self._emit_event(
                 thread_id,
                 normalize_activity_end_event("completed", str(run_id)),
                 str(run_id),
             )
-            await self.event_broker.publish(
+            await self._emit_event(
                 thread_id,
                 normalize_content_block_finish(full_content),
                 str(run_id),
             )
-            await self.event_broker.publish(
+            await self._emit_event(
                 thread_id,
                 normalize_message_finish(),
                 str(run_id),
             )
-            await self.event_broker.publish(
+            await self._emit_event(
                 thread_id,
                 normalize_run_lifecycle_event("completed"),
                 str(run_id),
@@ -518,16 +677,24 @@ class AgentProtocolService:
         except RunPaused:
             raise
         except asyncio.CancelledError:
-            await self.event_broker.publish(
-                thread_id,
-                normalize_activity_end_event("interrupted", str(run_id)),
-                str(run_id),
+            should_emit = getattr(
+                self.run_manager,
+                "should_emit_interrupted",
+                None,
             )
-            await self.event_broker.publish(
-                thread_id,
-                normalize_run_lifecycle_event("interrupted"),
-                str(run_id),
-            )
+            if should_emit is None or should_emit(run_id):
+                await self._emit_event(
+                    thread_id,
+                    normalize_activity_end_event("interrupted", str(run_id)),
+                    str(run_id),
+                    dedupe_key=f"run.cancel:{run_id}:activity_end",
+                )
+                await self._emit_event(
+                    thread_id,
+                    normalize_run_lifecycle_event("interrupted"),
+                    str(run_id),
+                    dedupe_key=f"run.cancel:{run_id}:lifecycle",
+                )
             raise
         except Exception as exc:
             logger.error(
@@ -535,12 +702,12 @@ class AgentProtocolService:
                 run_id,
                 type(exc).__name__,
             )
-            await self.event_broker.publish(
+            await self._emit_event(
                 thread_id,
                 normalize_activity_end_event("failed", str(run_id)),
                 str(run_id),
             )
-            await self.event_broker.publish(
+            await self._emit_event(
                 thread_id,
                 normalize_run_lifecycle_event(
                     "failed",
@@ -582,15 +749,22 @@ class AgentProtocolService:
             and approval.expires_at <= datetime.now(timezone.utc)
         ]
         if expired:
+            now = datetime.now(timezone.utc)
             async with AsyncSessionLocal() as db:
                 for approval in expired:
-                    current = await db.get(ToolApproval, approval.id)
+                    result = await db.execute(
+                        select(ToolApproval)
+                        .where(ToolApproval.id == approval.id)
+                        .execution_options(populate_existing=True)
+                    )
+                    current = result.scalar_one_or_none()
                     if current is not None and current.status == "pending":
                         current.status = "expired"
-                        current.resolved_at = datetime.now(timezone.utc)
+                        current.resolved_at = now
+                        approval.status = "expired"
+                        approval.resolved_at = now
                 await db.commit()
             for approval in expired:
-                approval.status = "expired"
                 await self._publish_approval_event(
                     str(thread_id),
                     approval,
@@ -608,6 +782,8 @@ class AgentProtocolService:
         user_id: UUID,
         decision: str,
         message: str | None = None,
+        db: AsyncSession | None = None,
+        commit: bool = True,
     ) -> ToolApprovalResponse:
         if decision not in APPROVAL_DECISIONS:
             raise ValueError("Invalid approval decision")
@@ -628,8 +804,15 @@ class AgentProtocolService:
             "respond": "answered",
         }[decision]
 
-        async with AsyncSessionLocal() as db:
-            approval = await db.get(ToolApproval, approval_id)
+        async def _validate_approval(
+            session: AsyncSession,
+        ) -> tuple[ToolApproval, bool]:
+            result = await session.execute(
+                select(ToolApproval)
+                .where(ToolApproval.id == approval_id)
+                .execution_options(populate_existing=True)
+            )
+            approval = result.scalar_one_or_none()
             if (
                 approval is None
                 or approval.run_id != run_id
@@ -640,10 +823,23 @@ class AgentProtocolService:
             if decision not in allowed_decisions(approval.provider, approval.tool_name):
                 raise ValueError("This decision is not allowed for this tool")
             if approval.status == resolved_for_decision:
-                return approval_response(approval)
+                return approval, True
             if approval.status != "pending":
                 raise ValueError("Approval is no longer pending")
+            return approval, False
 
+        if db is None:
+            async with AsyncSessionLocal() as lookup_db:
+                approval, already_resolved = await _validate_approval(
+                    lookup_db
+                )
+        else:
+            approval, already_resolved = await _validate_approval(db)
+        if already_resolved:
+            return approval_response(approval)
+
+        if db is not None and hasattr(db, "rollback"):
+            await db.rollback()
         agent, _ = await self._build_agent(user_id)
         snapshot = await agent.aget_state(
             {"configurable": {"thread_id": str(thread_id)}}
@@ -687,9 +883,23 @@ class AgentProtocolService:
             resume_decision = {"type": "approve"}
 
         interrupt_id = approval.interrupt_id
+        event_type = (
+            "approval_expired"
+            if expired
+            else "approval_answered"
+            if decision == "respond"
+            else "approval_resolved"
+            if decision == "approve"
+            else "approval_rejected"
+        )
 
-        async with AsyncSessionLocal() as db:
-            locked_approval_result = await db.execute(
+        async def _lock_and_resolve(
+            session: AsyncSession,
+            *,
+            transactional: bool,
+        ) -> tuple[ToolApproval, bool]:
+            nonlocal resolved_status, event_type, resume_decision
+            locked_approval_result = await session.execute(
                 select(ToolApproval)
                 .where(
                     ToolApproval.id == approval_id,
@@ -702,12 +912,19 @@ class AgentProtocolService:
             locked_approval = locked_approval_result.scalar_one_or_none()
             if locked_approval is None:
                 raise ValueError("Approval not found")
+            if (
+                locked_approval.interrupt_id != approval.interrupt_id
+                or locked_approval.tool_call_id != approval.tool_call_id
+                or locked_approval.tool_alias != approval.tool_alias
+                or locked_approval.arguments != approval.arguments
+            ):
+                raise ValueError("Approval is stale or no longer matches the paused tool call")
             if locked_approval.status != "pending":
                 if locked_approval.status == resolved_status:
-                    return approval_response(locked_approval)
+                    return locked_approval, True
                 raise ValueError("Approval is no longer pending")
 
-            locked_run_result = await db.execute(
+            locked_run_result = await session.execute(
                 select(Run)
                 .where(Run.id == run_id, Run.thread_id == thread_id)
                 .with_for_update()
@@ -718,46 +935,189 @@ class AgentProtocolService:
             if locked_run.status != RunStatus.WAITING_APPROVAL.value:
                 raise ValueError("Run is not waiting for approval")
 
+            lock_now = datetime.now(timezone.utc)
+            if locked_approval.expires_at <= lock_now:
+                if locked_approval.status == "pending":
+                    resolved_status = "expired"
+                    event_type = "approval_expired"
+                    resume_decision = {
+                        "type": "reject",
+                        "message": "The approval request expired before a decision was made.",
+                    }
+
             locked_approval.status = resolved_status
             locked_approval.resolved_at = now
-            await db.commit()
+            if transactional:
+                await session.flush()
+                await self._enqueue_approval_event(
+                    session,
+                    locked_approval,
+                    event_type=event_type,
+                )
+                await enqueue_outbox_event(
+                    session,
+                    dedupe_key=f"run.resume:{run_id}:{approval_id}",
+                    event_type=RUN_RESUME_EVENT,
+                    aggregate_type="run",
+                    aggregate_id=run_id,
+                    payload={
+                        "run_id": str(run_id),
+                        "thread_id": str(thread_id),
+                        "message": "",
+                        "user_id": str(user_id),
+                        "request_id": str(uuid4()),
+                        "resume": {interrupt_id: resume_decision},
+                    },
+                )
+            return locked_approval, False
 
-        await self._publish_approval_event(
-            str(thread_id),
-            locked_approval,
-            event_type=(
-                "approval_expired"
-                if expired
-                else "approval_answered"
-                if decision == "respond"
-                else "approval_resolved"
-                if decision == "approve"
-                else "approval_rejected"
-            ),
-        )
-        await self.run_manager.resume_waiting_run(
-            run_id,
-            lambda: self._execute(
+        if db is None:
+            async with AsyncSessionLocal() as legacy_db:
+                locked_approval, already_resolved = await _lock_and_resolve(
+                    legacy_db,
+                    transactional=False,
+                )
+                if already_resolved:
+                    return approval_response(locked_approval)
+                await legacy_db.commit()
+
+            await self._publish_approval_event(
+                str(thread_id),
+                locked_approval,
+                event_type=event_type,
+            )
+            resume_request_id = str(uuid4())
+            resume_payload = build_execution_payload(
                 run_id=run_id,
                 thread_id=str(thread_id),
                 message="",
                 user_id=user_id,
-                request_id=str(uuid4()),
-                resume={
-                    interrupt_id: resume_decision,
-                },
-            ),
-        )
+                request_id=resume_request_id,
+                resume={interrupt_id: resume_decision},
+            )
+            await self.run_manager.resume_waiting_run(
+                run_id,
+                lambda: self._execute(
+                    run_id=run_id,
+                    thread_id=str(thread_id),
+                    message="",
+                    user_id=user_id,
+                    request_id=resume_request_id,
+                    resume={
+                        interrupt_id: resume_decision,
+                    },
+                ),
+                execution_payload=resume_payload,
+            )
+            return approval_response(locked_approval)
+
+        locked_approval, _ = await _lock_and_resolve(db, transactional=True)
+        if commit:
+            await db.commit()
         return approval_response(locked_approval)
 
-    async def cancel_run(self, thread_id: str, run_id: UUID):
+    async def cancel_run(
+        self,
+        thread_id: str,
+        run_id: UUID,
+        *,
+        db: AsyncSession | None = None,
+        commit: bool = True,
+    ):
         run = await self.run_manager.get_run(run_id)
         if run is None or str(run.thread_id) != thread_id:
             raise ValueError("Run not found")
 
-        if run.status == RunStatus.WAITING_APPROVAL.value:
-            async with AsyncSessionLocal() as db:
-                result = await db.execute(
+        if db is not None:
+            result = await db.execute(
+                select(Run)
+                .where(Run.id == run_id, Run.thread_id == UUID(thread_id))
+                .with_for_update()
+            )
+            locked_run = result.scalar_one_or_none()
+            if locked_run is None:
+                raise ValueError("Run not found")
+
+            now = datetime.now(timezone.utc)
+            if locked_run.status in {
+                RunStatus.PENDING.value,
+                RunStatus.WAITING_APPROVAL.value,
+            }:
+                approvals_result = await db.execute(
+                    select(ToolApproval)
+                    .where(
+                        ToolApproval.run_id == run_id,
+                        ToolApproval.status == "pending",
+                    )
+                    .with_for_update()
+                )
+                approvals = list(approvals_result.scalars().all())
+                for approval in approvals:
+                    approval.status = "cancelled"
+                    approval.resolved_at = now
+                locked_run.status = RunStatus.CANCELLED.value
+                locked_run.finished_at = now
+                locked_run.cancel_requested_at = now
+                locked_run.execution_owner = None
+                locked_run.execution_lease_expires_at = None
+                locked_run.execution_heartbeat_at = None
+                locked_run.execution_payload = None
+                await db.flush()
+
+                for approval in approvals:
+                    await self._enqueue_approval_event(
+                        db,
+                        approval,
+                        event_type="approval_cancelled",
+                    )
+                await enqueue_protocol_event(
+                    db,
+                    thread_id=thread_id,
+                    run_id=str(run_id),
+                    event=normalize_activity_end_event(
+                        "interrupted",
+                        str(run_id),
+                    ),
+                    dedupe_key=f"run.cancel:{run_id}:activity_end",
+                )
+                await enqueue_protocol_event(
+                    db,
+                    thread_id=thread_id,
+                    run_id=str(run_id),
+                    event=normalize_run_lifecycle_event("interrupted"),
+                    dedupe_key=f"run.cancel:{run_id}:lifecycle",
+                )
+                if commit:
+                    await db.commit()
+                return
+
+            if locked_run.status == RunStatus.RUNNING.value:
+                if locked_run.cancel_requested_at is None:
+                    locked_run.cancel_requested_at = now
+                await db.flush()
+                await enqueue_outbox_event(
+                    db,
+                    dedupe_key=f"run.cancel:{run_id}",
+                    event_type=RUN_CANCEL_EVENT,
+                    aggregate_type="run",
+                    aggregate_id=run_id,
+                    payload={
+                        "run_id": str(run_id),
+                        "thread_id": thread_id,
+                    },
+                )
+                if commit:
+                    await db.commit()
+                return
+
+            raise ValueError("Only running runs can be cancelled")
+
+        if run.status in {
+            RunStatus.PENDING.value,
+            RunStatus.WAITING_APPROVAL.value,
+        }:
+            async with AsyncSessionLocal() as legacy_db:
+                result = await legacy_db.execute(
                     select(ToolApproval).where(
                         ToolApproval.run_id == run_id,
                         ToolApproval.status == "pending",
@@ -767,7 +1127,7 @@ class AgentProtocolService:
                 for approval in approvals:
                     approval.status = "cancelled"
                     approval.resolved_at = datetime.now(timezone.utc)
-                await db.commit()
+                await legacy_db.commit()
 
             await self.run_manager.cancel_run(run_id)
             for approval in approvals:

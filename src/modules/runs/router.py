@@ -1,9 +1,11 @@
+import asyncio
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.config import settings
 from db.session import get_db
 from modules.authentication.dependencies import get_current_user
 from modules.authentication.models import User
@@ -36,8 +38,20 @@ async def list_recent_runs(
     runs: list[RecentRunResponse] = []
     activities: list[RecentActivityResponse] = []
     broker = request.app.state.event_broker
+    run_rows = result.all()
+    semaphore = asyncio.Semaphore(
+        max(1, settings.redis_recent_activity_concurrency)
+    )
 
-    for run, conversation_title in result.all():
+    async def list_run_events(run):
+        async with semaphore:
+            return await broker.list_events(
+                str(run.thread_id),
+                str(run.id),
+                count=500,
+            )
+
+    for run, conversation_title in run_rows:
         runs.append(
             RecentRunResponse(
                 id=run.id,
@@ -51,11 +65,10 @@ async def list_recent_runs(
             )
         )
 
-        events = await broker.list_events(
-            str(run.thread_id),
-            str(run.id),
-            count=500,
-        )
+    events_per_run = await asyncio.gather(
+        *(list_run_events(run) for run, _ in run_rows)
+    )
+    for (run, conversation_title), events in zip(run_rows, events_per_run):
         for event in events:
             if event.method != "lifecycle" or not event.params.namespace:
                 continue

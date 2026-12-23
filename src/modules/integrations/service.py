@@ -1,12 +1,13 @@
 import logging
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import select, update
-from datetime import datetime, timezone
+from sqlalchemy import func, or_, select, update
+from datetime import datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.config import settings
 from core.encryption import decrypt_credentials
 from modules.integrations.models import IntegrationConnection, IntegrationOAuthState
 from modules.integrations.mcp_client import (
@@ -28,8 +29,57 @@ from modules.integrations.tool_cache import (
     get_cached_tool_definitions,
     invalidate_tool_definitions,
 )
+from modules.outbox.events import (
+    INTEGRATION_TOOL_CACHE_INVALIDATE_EVENT,
+    INTEGRATION_TOOL_CACHE_REFRESH_EVENT,
+)
+from modules.outbox.errors import PermanentOutboxError
+from modules.outbox.store import enqueue_outbox_event
 
 logger = logging.getLogger(__name__)
+
+
+def _is_terminal_oauth_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if (
+        isinstance(status_code, int)
+        and 400 <= status_code < 500
+        and status_code not in {408, 429}
+    ):
+        return True
+
+    if isinstance(exc, ValueError):
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in (
+                "does not match",
+                "authorization failed",
+                "authorization code is missing",
+                "oauth attempt is invalid or expired",
+                "did not persist an access token",
+            )
+        )
+    if isinstance(exc, RuntimeError):
+        message = str(exc).lower()
+        return "did not persist an access token" in message
+    return False
+
+
+def _oauth_failure_callback_error(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError):
+        return "GitHub OAuth attempt expired"
+    if isinstance(exc, ValueError) and "does not match" in str(exc):
+        return "github_account_mismatch"
+    if isinstance(exc, ValueError) and "authorization" in str(exc).lower():
+        return "GitHub authorization failed"
+    if isinstance(exc, RuntimeError) and "did not persist an access token" in str(exc):
+        return "GitHub MCP verification failed"
+    return "GitHub MCP verification failed"
 
 
 async def invalidate_user_integration_tool_cache(
@@ -366,6 +416,8 @@ async def create_user_integration(
     user_id: UUID,
     data: dict,
     redis: Redis | None = None,
+    *,
+    commit: bool = True,
 ) -> IntegrationConnection:
 
     access_token = data.get("access_token")
@@ -382,6 +434,8 @@ async def create_user_integration(
 
     # Validate MCP server connection before saving.
     validate_mcp_server_url(data["server_url"])
+    if hasattr(db, "rollback"):
+        await db.rollback()
     mcp_tools = await discover_tools(
         server_url=data["server_url"],
         access_token=access_token,
@@ -403,31 +457,55 @@ async def create_user_integration(
     )
 
     db.add(integration)
-    await db.commit()
+    if commit:
+        await db.commit()
+        await db.refresh(integration)
+
+        if redis is not None:
+            try:
+                await cache_tool_definitions(
+                    redis,
+                    user_id=user_id,
+                    integration_id=integration.id,
+                    provider=integration.provider,
+                    tools=mcp_tools,
+                )
+            except Exception as exc:
+                log_integration_operation(
+                    logger,
+                    operation="integration.tools.cache_write",
+                    provider=integration.provider,
+                    integration_id=str(integration.id),
+                    mcp_discovery=False,
+                    tool_execution=False,
+                    outcome="failed",
+                    error_type=type(exc).__name__,
+                    level=logging.WARNING,
+                )
+        return integration
+
+    await db.flush()
     await db.refresh(integration)
-
-    if redis is not None:
-        try:
-            await cache_tool_definitions(
-                redis,
-                user_id=user_id,
-                integration_id=integration.id,
-                provider=integration.provider,
-                tools=mcp_tools,
-            )
-        except Exception as exc:
-            log_integration_operation(
-                logger,
-                operation="integration.tools.cache_write",
-                provider=integration.provider,
-                integration_id=str(integration.id),
-                mcp_discovery=False,
-                tool_execution=False,
-                outcome="failed",
-                error_type=type(exc).__name__,
-                level=logging.WARNING,
-            )
-
+    await enqueue_outbox_event(
+        db,
+        dedupe_key=f"integration.tools.refresh:{integration.id}",
+        event_type=INTEGRATION_TOOL_CACHE_REFRESH_EVENT,
+        aggregate_type="integration",
+        aggregate_id=integration.id,
+        payload={
+            "user_id": str(user_id),
+            "integration_id": str(integration.id),
+            "provider": integration.provider,
+            "tools": [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                }
+                for tool in mcp_tools
+            ],
+        },
+    )
     return integration
 
 
@@ -457,6 +535,8 @@ async def delete_user_integration(
     user_id: UUID,
     connection_id: UUID,
     redis: Redis | None = None,
+    *,
+    commit: bool = True,
 ) -> None:
 
     result = await db.execute(
@@ -472,19 +552,37 @@ async def delete_user_integration(
         raise ValueError("Integration not found")
 
     await db.delete(connection)
-    await db.commit()
-    if redis is not None:
-        await invalidate_user_integration_tool_cache(
-            redis,
-            user_id=user_id,
-            integration_id=connection_id,
-            provider=connection.provider,
-        )
+    if commit:
+        await db.commit()
+        if redis is not None:
+            await invalidate_user_integration_tool_cache(
+                redis,
+                user_id=user_id,
+                integration_id=connection_id,
+                provider=connection.provider,
+            )
+        return
+
+    await db.flush()
+    await enqueue_outbox_event(
+        db,
+        dedupe_key=f"integration.tools.invalidate:{connection_id}:delete",
+        event_type=INTEGRATION_TOOL_CACHE_INVALIDATE_EVENT,
+        aggregate_type="integration",
+        aggregate_id=connection_id,
+        payload={
+            "user_id": str(user_id),
+            "integration_id": str(connection_id),
+            "provider": connection.provider,
+        },
+    )
 
 
 async def create_pending_github_connection(
     db: AsyncSession,
     user_id: UUID,
+    *,
+    commit: bool = True,
 ) -> IntegrationConnection:
     pending_query = (
         select(IntegrationConnection)
@@ -512,20 +610,24 @@ async def create_pending_github_connection(
     )
 
     db.add(connection)
+    if commit:
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
 
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
+            result = await db.execute(pending_query)
+            existing = result.scalar_one_or_none()
 
-        result = await db.execute(pending_query)
-        existing = result.scalar_one_or_none()
+            if existing is None:
+                raise
 
-        if existing is None:
-            raise
+            return existing
 
-        return existing
+        await db.refresh(connection)
+        return connection
 
+    await db.flush()
     await db.refresh(connection)
     return connection
 
@@ -535,6 +637,8 @@ async def prepare_github_reconnect(
     user_id: UUID,
     integration_id: UUID,
     redis: Redis | None = None,
+    *,
+    commit: bool = True,
 ) -> IntegrationConnection:
     result = await db.execute(
         select(IntegrationConnection)
@@ -557,14 +661,30 @@ async def prepare_github_reconnect(
     connection.access_token_expires_at = None
     connection.refresh_token_expires_at = None
     connection.scopes = None
-    await db.commit()
-    await db.refresh(connection)
+    if commit:
+        await db.commit()
+        await db.refresh(connection)
 
-    await invalidate_user_integration_tool_cache(
-        redis,
-        user_id=user_id,
-        integration_id=integration_id,
-        provider="github",
+        await invalidate_user_integration_tool_cache(
+            redis,
+            user_id=user_id,
+            integration_id=integration_id,
+            provider="github",
+        )
+        return connection
+
+    await db.flush()
+    await enqueue_outbox_event(
+        db,
+        dedupe_key=f"integration.tools.invalidate:{integration_id}:reconnect:{uuid4()}",
+        event_type=INTEGRATION_TOOL_CACHE_INVALIDATE_EVENT,
+        aggregate_type="integration",
+        aggregate_id=integration_id,
+        payload={
+            "user_id": str(user_id),
+            "integration_id": str(integration_id),
+            "provider": "github",
+        },
     )
     return connection
 
@@ -594,10 +714,13 @@ async def complete_github_mcp_oauth(
         connection = connection_result.scalar_one_or_none()
 
         if connection is None:
-            raise ValueError("GitHub integration is unavailable")
+            raise PermanentOutboxError("GitHub integration is unavailable")
 
         expected_github_account_id = connection.provider_account_id
 
+        stale_cutoff = now - timedelta(
+            seconds=settings.oauth_orchestration_stale_seconds
+        )
         claim_result = await db.execute(
             update(IntegrationOAuthState)
             .where(
@@ -606,18 +729,49 @@ async def complete_github_mcp_oauth(
                 IntegrationOAuthState.integration_id == integration_id,
                 IntegrationOAuthState.provider == "github",
                 IntegrationOAuthState.expires_at > now,
-                IntegrationOAuthState.consumed_at.is_(None),
-                IntegrationOAuthState.orchestration_started_at.is_(None),
+                IntegrationOAuthState.callback_error.is_(None),
+                or_(
+                    IntegrationOAuthState.orchestration_started_at.is_(None),
+                    IntegrationOAuthState.orchestration_started_at
+                    <= stale_cutoff,
+                ),
             )
-            .values(orchestration_started_at=now)
+            .values(
+                orchestration_started_at=now,
+                orchestration_lease_expires_at=now
+                + timedelta(seconds=settings.oauth_orchestration_stale_seconds),
+                orchestration_attempts=(
+                    func.coalesce(
+                        IntegrationOAuthState.orchestration_attempts,
+                        0,
+                    )
+                    + 1
+                ),
+            )
             .returning(IntegrationOAuthState.id)
         )
 
         if claim_result.scalar_one_or_none() is None:
             await db.rollback()
-            raise ValueError(
+            raise PermanentOutboxError(
                 "GitHub OAuth attempt is unavailable or already processing"
             )
+
+        attempt_result = await db.execute(
+            select(IntegrationOAuthState).where(
+                IntegrationOAuthState.id == attempt_id,
+                IntegrationOAuthState.user_id == user_id,
+                IntegrationOAuthState.integration_id == integration_id,
+                IntegrationOAuthState.provider == "github",
+            )
+        )
+        attempt = attempt_result.scalar_one_or_none()
+        if attempt is None:
+            await db.rollback()
+            raise PermanentOutboxError(
+                "GitHub OAuth attempt is unavailable"
+            )
+        skip_interactive = attempt.consumed_at is not None
 
         await db.commit()
 
@@ -638,14 +792,15 @@ async def complete_github_mcp_oauth(
         outcome="started",
     )
     try:
-        async with create_github_mcp_session(
-            user_id=user_id,
-            integration_id=integration_id,
-            attempt_id=attempt_id,
-            allow_interactive_auth=True,
-            redis=redis,
-        ) as session:
-            mcp_tools = (await session.list_tools()).tools
+        if not skip_interactive:
+            async with create_github_mcp_session(
+                user_id=user_id,
+                integration_id=integration_id,
+                attempt_id=attempt_id,
+                allow_interactive_auth=True,
+                redis=redis,
+            ) as session:
+                mcp_tools = (await session.list_tools()).tools
         tokens = await DatabaseOAuthTokenStorage(
             user_id=user_id,
             integration_id=integration_id,
@@ -660,8 +815,33 @@ async def complete_github_mcp_oauth(
             and github_account_id != str(expected_github_account_id)
         ):
             raise ValueError("GitHub account does not match the connected account")
+        if mcp_tools is None:
+            mcp_tools = await discover_github_tools(
+                user_id=user_id,
+                integration_id=integration_id,
+                redis=redis,
+            )
 
     except Exception as exc:
+        terminal = _is_terminal_oauth_error(exc)
+        if not terminal:
+            async with AsyncSessionLocal() as db:
+                await db.execute(
+                    update(IntegrationOAuthState)
+                    .where(
+                        IntegrationOAuthState.id == attempt_id,
+                        IntegrationOAuthState.user_id == user_id,
+                        IntegrationOAuthState.integration_id == integration_id,
+                    )
+                    .values(
+                        orchestration_started_at=None,
+                        orchestration_lease_expires_at=None,
+                        orchestration_attempts=0,
+                    )
+                )
+                await db.commit()
+            raise
+
         log_integration_operation(
             logger,
             operation="github.oauth.connection_verify",
@@ -672,7 +852,6 @@ async def complete_github_mcp_oauth(
             outcome="failed",
             error_type=type(exc).__name__,
         )
-        # 3. Clean up partial user tokens after failure.
         async with AsyncSessionLocal() as db:
             await db.execute(
                 update(IntegrationConnection)
@@ -692,7 +871,6 @@ async def complete_github_mcp_oauth(
                     status="reauthorization_required",
                 )
             )
-
             await db.execute(
                 update(IntegrationOAuthState)
                 .where(
@@ -703,19 +881,15 @@ async def complete_github_mcp_oauth(
                 .values(
                     authorization_url=None,
                     authorization_code_encrypted=None,
-                    callback_error=(
-                        "github_account_mismatch"
-                        if isinstance(exc, ValueError)
-                        and "does not match" in str(exc)
-                        else "GitHub MCP verification failed"
-                    ),
+                    callback_error=_oauth_failure_callback_error(exc),
                     consumed_at=datetime.now(timezone.utc),
                 )
             )
-
             await db.commit()
 
-        raise RuntimeError("GitHub MCP OAuth verification failed") from None
+        raise PermanentOutboxError(
+            "GitHub MCP OAuth verification failed"
+        ) from exc
     log_integration_operation(
         logger,
         operation="github.oauth.connection_verify",

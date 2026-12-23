@@ -1,7 +1,16 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text, func, Index, text
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -154,6 +163,16 @@ class IntegrationOAuthState(Base):
     orchestration_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
+    )
+    orchestration_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    orchestration_attempts = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
     )
     redirect_uri = mapped_column(String(2048), nullable=False)
     expires_at = mapped_column(DateTime(timezone=True), nullable=False, index=True)

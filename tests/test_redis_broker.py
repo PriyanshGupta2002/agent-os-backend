@@ -330,3 +330,55 @@ async def test_detects_missing_event_in_stream():
 
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_outbox_retry_dedupe_returns_original_event():
+    client = redis.from_url(settings.redis_url, decode_responses=True)
+    broker = RedisEventBroker(client)
+    thread_id = f"dedupe-{uuid4()}"
+    run_id = f"run-{uuid4()}"
+    event = make_event({"event": "started"})
+    event_id = str(uuid4())
+    dedupe_key = f"protocol:{run_id}:{event_id}"
+    try:
+        first = await broker.publish(
+            thread_id,
+            event,
+            run_id,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+        )
+        second = await broker.publish(
+            thread_id,
+            event,
+            run_id,
+            event_id=event_id,
+            dedupe_key=dedupe_key,
+        )
+        stream_key, _ = broker._get_keys(thread_id, run_id)
+        entries = await client.xrange(stream_key, min="-", max="+")
+        assert first.seq == 1
+        assert second.seq == 1
+        assert second.event_id == event_id
+        assert len(entries) == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_publish_sets_stream_and_sequence_ttl():
+    client = redis.from_url(settings.redis_url, decode_responses=True)
+    broker = RedisEventBroker(client)
+    thread_id = f"ttl-{uuid4()}"
+    run_id = f"run-{uuid4()}"
+    event = make_event({"event": "started"})
+    try:
+        await broker.publish(thread_id, event, run_id)
+        stream_key, sequence_key = broker._get_keys(thread_id, run_id)
+        stream_ttl = await client.ttl(stream_key)
+        sequence_ttl = await client.ttl(sequence_key)
+        assert stream_ttl > 0
+        assert sequence_ttl > 0
+    finally:
+        await client.aclose()

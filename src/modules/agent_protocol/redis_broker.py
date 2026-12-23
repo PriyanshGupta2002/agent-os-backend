@@ -1,11 +1,22 @@
+from hashlib import sha256
 from uuid import uuid4
 
 from redis.asyncio import Redis
+
+from core.config import settings
 
 from modules.agent_protocol.schemas import ProtocolEvent
 from collections.abc import AsyncIterator
 
 PUBLISH_EVENT_SCRIPT = """
+local dedupe_ttl = tonumber(ARGV[2])
+if dedupe_ttl and dedupe_ttl > 0 then
+    local existing = redis.call('GET', KEYS[3])
+    if existing then
+        return existing
+    end
+end
+
 local sequence = redis.call('INCR', KEYS[2])
 
 local serialized_event = string.gsub(
@@ -15,13 +26,38 @@ local serialized_event = string.gsub(
     1
 )
 
-redis.call(
-    'XADD',
-    KEYS[1],
-    tostring(sequence) .. '-0',
-    'event',
-    serialized_event
-)
+local maxlen = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local entry_id = tostring(sequence) .. '-0'
+if maxlen and maxlen > 0 then
+    redis.call(
+        'XADD',
+        KEYS[1],
+        'MAXLEN',
+        '~',
+        tostring(maxlen),
+        entry_id,
+        'event',
+        serialized_event
+    )
+else
+    redis.call(
+        'XADD',
+        KEYS[1],
+        entry_id,
+        'event',
+        serialized_event
+    )
+end
+
+if dedupe_ttl and dedupe_ttl > 0 then
+    redis.call('SET', KEYS[3], serialized_event, 'EX', dedupe_ttl)
+end
+
+if ttl and ttl > 0 then
+    redis.call('EXPIRE', KEYS[1], ttl)
+    redis.call('EXPIRE', KEYS[2], ttl)
+end
 
 return serialized_event
 """
@@ -51,15 +87,26 @@ class RedisEventBroker:
 
         return stream_key, sequence_key
 
+    def _get_dedupe_key(self, thread_id: str, dedupe_key: str) -> str:
+        digest = sha256(dedupe_key.encode("utf-8")).hexdigest()
+        return f"agentos:thread:{{{thread_id}}}:dedupe:{digest}"
+
     async def publish(
-        self, thread_id: str, event: ProtocolEvent, run_id: str
+        self,
+        thread_id: str,
+        event: ProtocolEvent,
+        run_id: str,
+        *,
+        event_id: str | None = None,
+        dedupe_key: str | None = None,
+        dedupe_ttl_seconds: int | None = None,
     ) -> ProtocolEvent:
 
         stream_key, sequence_key = self._get_keys(thread_id, run_id)
 
         event = event.model_copy(
             update={
-                "event_id": str(uuid4()),
+                "event_id": event_id or event.event_id or str(uuid4()),
                 "seq": 0,
             }
         )
@@ -68,10 +115,25 @@ class RedisEventBroker:
             by_alias=True,
             exclude_none=True,
         )
+        ttl = 0
+        if dedupe_key is not None:
+            ttl = (
+                dedupe_ttl_seconds
+                if dedupe_ttl_seconds is not None
+                else settings.outbox_dedupe_ttl_seconds
+            )
+            redis_dedupe_key = self._get_dedupe_key(thread_id, dedupe_key)
+        else:
+            redis_dedupe_key = stream_key
 
         result = await self.publish_script(
-            keys=[stream_key, sequence_key],
-            args=[payload],
+            keys=[stream_key, sequence_key, redis_dedupe_key],
+            args=[
+                payload,
+                str(max(0, ttl)),
+                str(max(0, settings.redis_stream_maxlen)),
+                str(max(0, settings.redis_stream_ttl_seconds)),
+            ],
         )
 
         return ProtocolEvent.model_validate_json(result)

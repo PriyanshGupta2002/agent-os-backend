@@ -1,11 +1,13 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.session import get_db
 from modules.authentication.dependencies import get_current_user
 from modules.authentication.models import User
+from modules.authentication.rate_limit import rate_limit_by_user
+from modules.idempotency.http import execute_idempotent_request
 
 from modules.conversations.schemas import (
     ConversationCreate,
@@ -36,14 +38,44 @@ router = APIRouter(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_new_conversation(
-    request: ConversationCreate,
+    data: ConversationCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _rate_limit: None = Depends(
+        rate_limit_by_user(
+            "conversations.create",
+            limit=20,
+            window_seconds=60,
+        )
+    ),
 ):
-    return await create_conversation(
-        db=db,
+    async def execute_create_conversation() -> ConversationResponse:
+        idempotency_key = request.headers.get("idempotency-key")
+        service_kwargs = {}
+        if idempotency_key is not None and idempotency_key.strip():
+            service_kwargs = {"commit": False}
+        conversation = await create_conversation(
+            db=db,
+            user_id=current_user.id,
+            data=data,
+            **service_kwargs,
+        )
+        return ConversationResponse.model_validate(conversation)
+
+    return await execute_idempotent_request(
+        request=request,
         user_id=current_user.id,
-        data=request,
+        scope="conversations.create",
+        request_payload=data.model_dump(mode="json"),
+        status_code=status.HTTP_201_CREATED,
+        execute=execute_create_conversation,
+        resource_id_resolver=lambda response: response.id,
+        **(
+            {"db": db}
+            if request.headers.get("idempotency-key", "").strip()
+            else {}
+        ),
     )
 
 

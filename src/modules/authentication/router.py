@@ -26,6 +26,7 @@ from modules.authentication.services import (
 
 from modules.authentication.dependencies import get_current_user
 from modules.authentication.models import User
+from modules.authentication.rate_limit import rate_limit_by_ip
 from core.config import settings
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -39,6 +40,9 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 async def register(
     request: UserRegister,
     db: AsyncSession = Depends(get_db),
+    _rate_limit: None = Depends(
+        rate_limit_by_ip("auth.register", limit=5, window_seconds=300)
+    ),
 ):
     try:
         user = await register_user(
@@ -59,6 +63,9 @@ async def register(
 async def login(
     request: LoginRequest,
     db: AsyncSession = Depends(get_db),
+    _rate_limit: None = Depends(
+        rate_limit_by_ip("auth.login", limit=10, window_seconds=60)
+    ),
 ):
     try:
         user, access_token, refresh_token = await login_user(
@@ -93,6 +100,9 @@ async def login(
 async def refresh(
     request: RefreshRequest,
     db: AsyncSession = Depends(get_db),
+    _rate_limit: None = Depends(
+        rate_limit_by_ip("auth.refresh", limit=30, window_seconds=60)
+    ),
 ):
     try:
         access_token = await refresh_access_token(

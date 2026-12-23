@@ -15,6 +15,7 @@ async def create_conversation(
     db: AsyncSession,
     user_id: UUID,
     data: ConversationCreate,
+    commit: bool = True,
 ) -> Conversation:
 
     conversation = Conversation(
@@ -23,7 +24,10 @@ async def create_conversation(
     )
 
     db.add(conversation)
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     await db.refresh(conversation)
 
     return conversation
