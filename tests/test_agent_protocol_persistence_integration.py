@@ -7,6 +7,7 @@ from modules.agent_protocol.schemas import ProtocolEvent
 from modules.conversations.models import Conversation
 from modules.authentication.models import User
 from modules.chat.services import get_conversation_messages
+from modules.runs.models import Run
 from modules.runs.manager import RunManager
 
 
@@ -82,6 +83,12 @@ async def test_agent_protocol_persists_user_and_assistant_messages(
 
     # Act: execute the actual persistence flow
     run_id = uuid4()
+
+    # Create a Run row so message.run_id FK is satisfied
+    db_session.add(
+        Run(id=run_id, thread_id=conversation.id, status="running")
+    )
+    await db_session.flush()
 
     await service._execute(
         run_id=run_id,

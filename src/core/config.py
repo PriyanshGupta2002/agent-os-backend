@@ -45,6 +45,43 @@ class Settings(BaseSettings):
     run_cancel_poll_interval_seconds: float = 1.0
     run_shutdown_timeout_seconds: float = 10.0
 
+    # Tool execution retries (READ-only tools only; bounded exponential backoff)
+    tool_max_retries: int = 2
+    tool_retry_initial_delay: float = 1.0
+    tool_retry_max_delay: float = 8.0
+    tool_retry_backoff_factor: float = 2.0
+    tool_retry_jitter: bool = True
+
+    # Context-window management and summarization
+    context_summarization_enabled: bool = True
+    # Override; when None the configured model's profile max_input_tokens is used.
+    context_token_budget: int | None = None
+    context_fallback_token_budget: int = 128_000
+    summarization_trigger_fraction: float = 0.85
+    summarization_keep_messages: int = 20
+    summarization_input_token_budget: int = 4000
+    summarization_max_tokens: int = 2048
+    summarization_truncate_args_max_chars: int = 2000
+    tool_result_max_chars: int = 20_000
+
+    # Persistent user long-term memory
+    memory_enabled: bool = True
+    memory_max_items: int = 8
+    memory_token_budget: int = 600
+    memory_search_limit: int = 50
+    memory_temporary_ttl_days: int = 30
+
+    # PII detection, redaction and privacy policy
+    pii_guardrails_enabled: bool = True
+    pii_local_detection: bool = True
+    pii_log_redaction_enabled: bool = True
+    pii_external_llm_redaction: bool = True
+    pii_memory_protection: bool = True
+    pii_min_confidence: float = 0.75
+    pii_default_action: str = "redact"
+    pii_tool_protection_enabled: bool = True
+    pii_response_redaction_enabled: bool = True
+
     # Database connection pool
     database_pool_size: int = 10
     database_max_overflow: int = 20

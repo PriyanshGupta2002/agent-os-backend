@@ -1578,3 +1578,93 @@ async def test_execute_streams_ephemeral_events_directly_and_durable_through_out
         for event in durable_events
     } == {"activity_end", "completed"}
     assert [session.commits for session in sessions if session.commits] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_execute_persists_usage_event_through_outbox(
+    monkeypatch,
+    mock_message_persistence,
+):
+    class FakeOutboxSession:
+        def __init__(self):
+            self.commits = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_value, traceback):
+            return False
+
+        async def commit(self):
+            self.commits += 1
+
+        async def get(self, model, key):
+            return None
+
+    sessions = []
+
+    def session_factory():
+        session = FakeOutboxSession()
+        sessions.append(session)
+        return session
+
+    enqueued_usage = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.AsyncSessionLocal",
+        session_factory,
+    )
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.enqueue_usage_event",
+        enqueued_usage,
+    )
+
+    async def fake_stream_chat(agent, message, thread_id, resume=None):
+        yield {
+            "type": "usage",
+            "invocation_id": "inv-1",
+            "provider": "openrouter",
+            "model": "google/gemini-3.8-flash",
+            "usage_source": "api_response",
+            "usage_metadata": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+            },
+            "recorded_at": "2026-01-01T00:00:00+00:00",
+        }
+        yield {"type": "done"}
+
+    monkeypatch.setattr(
+        "modules.agent_protocol.services.stream_chat",
+        fake_stream_chat,
+    )
+
+    service = AgentProtocolService(
+        agent=object(),
+        run_manager=FakeRunManager(),
+        event_broker=FakeEventBroker(),
+        outbox_enabled=False,
+    )
+    run_id = uuid4()
+    user_id = uuid4()
+    thread_id = uuid4()
+
+    await service._execute(
+        run_id=run_id,
+        thread_id=str(thread_id),
+        message="Hello",
+        user_id=user_id,
+    )
+
+    enqueued_usage.assert_awaited_once()
+    kwargs = enqueued_usage.await_args.kwargs
+    assert kwargs["dedupe_key"] == "usage:inv-1"
+    assert kwargs["event_type"] == "usage.event"
+    assert kwargs["payload"]["invocation_id"] == "inv-1"
+    assert kwargs["payload"]["run_id"] == str(run_id)
+    assert kwargs["payload"]["user_id"] == str(user_id)
+    assert kwargs["payload"]["conversation_id"] == str(thread_id)
+    assert kwargs["payload"]["provider"] == "openrouter"
+    assert kwargs["payload"]["model"] == "google/gemini-3.8-flash"
+    assert kwargs["payload"]["usage_metadata"]["input_tokens"] == 100
+    assert kwargs["payload"]["recorded_at"] == "2026-01-01T00:00:00+00:00"
+    assert any(session.commits >= 1 for session in sessions)

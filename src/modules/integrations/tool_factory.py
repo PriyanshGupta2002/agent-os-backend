@@ -8,12 +8,14 @@ from langchain_core.tools import StructuredTool
 from redis.asyncio import Redis
 
 from modules.integrations.tool_policy import classify_tool
+from modules.integrations.errors import RetryableToolError
 from modules.integrations.mcp_client import (
     execute_tool,
     execute_github_tool,
 )
 import logging
 from modules.integrations.diagnostics import log_integration_operation
+from modules.privacy.service import privacy_service
 
 logger = logging.getLogger(__name__)
 
@@ -114,12 +116,13 @@ def convert_mcp_tool(
             else:
                 message = "MCP request timed out. Please retry."
 
-            raise RuntimeError(message) from None
+            raise RetryableToolError(message, category="timeout") from None
 
         if result.is_error:
-            error_details = "\n".join(
+            raw_error_details = "\n".join(
                 item.text for item in result.content if hasattr(item, "text")
             )
+            error_details = privacy_service.redact_for_log(raw_error_details)
 
             logger.error(
                 "MCP tool '%s' failed: %s",
