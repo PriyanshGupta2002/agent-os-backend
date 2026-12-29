@@ -23,6 +23,7 @@ from modules.outbox.events import (
     RUN_CANCEL_EVENT,
     RUN_EXECUTE_EVENT,
     RUN_RESUME_EVENT,
+    USAGE_EVENT,
 )
 from modules.outbox.protocol import (
     PROTOCOL_EVENT_TYPE,
@@ -349,6 +350,14 @@ async def handle_integration_tool_cache_invalidate(
     )
 
 
+async def handle_usage_event(event: OutboxEventSnapshot) -> None:
+    """Persist a usage event payload via LlmUsageEvent repository."""
+    from modules.usage.services import persist_usage_event
+
+    payload = event.payload
+    await persist_usage_event(payload)
+
+
 def build_outbox_dispatcher(
     *,
     agent_protocol_service: AgentProtocolService,
@@ -410,4 +419,5 @@ def build_outbox_dispatcher(
         ),
         lane="integration_cache",
     )
+    dispatcher.register(USAGE_EVENT, handle_usage_event, lane="usage")
     return dispatcher

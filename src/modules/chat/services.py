@@ -1,12 +1,14 @@
 from collections.abc import AsyncIterator
+from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 from modules.chat.schemas import (
     AgentActivityEvent,
     AgentDoneEvent,
     AgentTokenEvent,
+    UsageEvent,
 )
-
 
 from uuid import UUID
 
@@ -14,10 +16,82 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from modules.chat.models import Message
+from modules.privacy.service import privacy_service
 from langgraph.types import Command
 
 
+def _usage_metadata_from_output(output: Any) -> dict[str, Any]:
+    """Read LangChain usage_metadata from a chat model output message."""
+    if output is None:
+        return {}
+    if isinstance(output, dict):
+        usage_metadata = output.get("usage_metadata")
+    else:
+        usage_metadata = getattr(output, "usage_metadata", None)
+    if isinstance(usage_metadata, dict):
+        return dict(usage_metadata)
+    return {}
+
+
+def extract_usage_payload(
+    run_id: str,
+    event_data: dict | None,
+    metadata: dict | None,
+) -> dict[str, Any] | None:
+    """Extract usage payload from an on_chat_model_end event.
+
+    LangChain v2 event data for chat models looks like:
+    {"output": AIMessage/AIMessageChunk, "input": ...}.
+    Provider and model are in tracer metadata (ls_provider, ls_model_name).
+    """
+    if not isinstance(event_data, dict):
+        return None
+
+    output = event_data.get("output")
+    if output is None:
+        return None
+
+    usage_metadata = _usage_metadata_from_output(output)
+    response_metadata: dict[str, Any] = {}
+    if isinstance(output, dict):
+        raw_response_metadata = output.get("response_metadata")
+        if isinstance(raw_response_metadata, dict):
+            response_metadata = raw_response_metadata
+    else:
+        raw_response_metadata = getattr(output, "response_metadata", None)
+        if isinstance(raw_response_metadata, dict):
+            response_metadata = raw_response_metadata
+
+    metadata = metadata if isinstance(metadata, dict) else {}
+    provider = (
+        metadata.get("ls_provider")
+        or metadata.get("provider")
+        or response_metadata.get("model_provider")
+        or "openrouter"
+    )
+    model_name = (
+        metadata.get("ls_model_name")
+        or metadata.get("model_name")
+        or metadata.get("model")
+        or response_metadata.get("model_name")
+        or response_metadata.get("model")
+        or getattr(output, "name", None)
+        or "unknown"
+    )
+
+    return {
+        "invocation_id": str(uuid4()),
+        "run_id": run_id,
+        "provider": str(provider),
+        "model": str(model_name),
+        "usage_source": "api_response",
+        "usage_metadata": usage_metadata,
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 async def process_chat(agent, message: str, thread_id: str):
+    privacy_service.inspect_user_input(message)
     result = await agent.ainvoke(
         {
             "messages": [
@@ -34,7 +108,10 @@ async def process_chat(agent, message: str, thread_id: str):
         },
     )
 
-    return result["messages"][-1].content
+    content = result["messages"][-1].content
+    if isinstance(content, str):
+        return privacy_service.protect_assistant_response(content).text
+    return content
 
 
 async def stream_chat(
@@ -130,6 +207,19 @@ async def stream_chat(
             }
             continue
 
+        # Completed LLM invocation: extract usage metadata for cost tracking.
+        # Each on_chat_model_end is one real model call (supervisor or
+        # subagent); streaming chunks are NOT counted here.
+        if event_type == "on_chat_model_end" and run_id:
+            usage_payload = extract_usage_payload(
+                run_id=str(run_id),
+                event_data=event_data,
+                metadata=metadata,
+            )
+            if usage_payload is not None:
+                yield {"type": "usage", **usage_payload}
+            continue
+
         # Subagent started
         if event_type == "on_chain_start" and name in {
             "researcher",
@@ -167,6 +257,7 @@ async def stream_chat(
             content = getattr(chunk, "content", "")
 
             if isinstance(content, str) and content:
+                content = privacy_service.redact_assistant_chunk(content)
                 if not response_started:
                     response_started = True
                     yield {
@@ -186,6 +277,9 @@ async def stream_chat(
                 )
 
                 if text_content:
+                    text_content = privacy_service.redact_assistant_chunk(
+                        text_content
+                    )
                     if not response_started:
                         response_started = True
                         yield {
@@ -205,11 +299,13 @@ async def save_message(
     conversation_id: UUID,
     role: str,
     content: str,
+    run_id: UUID | None = None,
 ) -> Message:
     message = Message(
         conversation_id=conversation_id,
         role=role,
         content=content,
+        run_id=run_id,
     )
 
     db.add(message)

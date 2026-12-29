@@ -38,19 +38,25 @@ from modules.integrations.diagnostics import (
     set_integration_request_context,
 )
 from modules.integrations.service import build_user_integration_tools
+from modules.usage.services import enqueue_usage_event
 from modules.runs.execution import build_execution_payload
 from modules.runs.manager import RunManager, RunPaused, RunStatus
 from modules.outbox.events import (
     RUN_CANCEL_EVENT,
     RUN_EXECUTE_EVENT,
     RUN_RESUME_EVENT,
+    USAGE_EVENT,
 )
 from modules.outbox.protocol import (
     enqueue_protocol_event,
     is_durable_protocol_event,
 )
 from modules.outbox.store import enqueue_outbox_event
+from modules.memory.service import UserMemoryService
+from modules.privacy.schemas import PolicyContext
+from modules.privacy.service import privacy_service
 from modules.runs.models import Run, ToolApproval
+from modules.chat.models import Message
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +86,12 @@ TOOL_SUMMARIES = {
 }
 
 
+_APPROVAL_PRIVACY_CONTEXT = PolicyContext(
+    source="approval_ui",
+    destination="approval_ui",
+)
+
+
 def sanitize_approval_arguments(
     value: Any,
     *,
@@ -106,7 +118,13 @@ def sanitize_approval_arguments(
         ]
     if isinstance(value, str):
         text = SECRET_PATTERN.sub("[REDACTED]", value)
-        return text[:1000]
+        protected = privacy_service.protect_text(
+            text,
+            context=_APPROVAL_PRIVACY_CONTEXT,
+            log=False,
+            fail_closed=True,
+        )
+        return protected.text[:1000]
     if value is None or isinstance(value, (bool, int, float)):
         return value
     return "[unsupported value]"
@@ -176,6 +194,7 @@ class AgentProtocolService:
         checkpointer: Any = None,
         redis: Redis | None = None,
         outbox_enabled: bool = False,
+        store: Any = None,
     ):
         self.agent = agent
         self.run_manager = run_manager
@@ -183,6 +202,8 @@ class AgentProtocolService:
         self.checkpointer = checkpointer
         self.redis = redis
         self.outbox_enabled = outbox_enabled
+        self.store = store
+        self.memory = UserMemoryService(store)
 
     def _build_approval_protocol_event(
         self,
@@ -321,7 +342,7 @@ class AgentProtocolService:
             await db.commit()
         return run.id
 
-    async def _build_agent(self, user_id: UUID):
+    async def _build_agent(self, user_id: UUID, *, query: str | None = None):
         async with AsyncSessionLocal() as db:
             log_integration_operation(
                 logger,
@@ -357,7 +378,25 @@ class AgentProtocolService:
             tool_execution=False,
             outcome="succeeded",
         )
-        agent = create_agent(checkpointer=self.checkpointer, tools=tools)
+        memory_context = ""
+        if self.store is not None:
+            try:
+                memory_context = await self.memory.build_prompt_context(
+                    user_id=user_id,
+                    query=query or "",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "agent.memory.retrieval_failed error_type=%s",
+                    type(exc).__name__,
+                )
+        agent = create_agent(
+            checkpointer=self.checkpointer,
+            tools=tools,
+            query=query,
+            memory_context=memory_context,
+            store=self.store,
+        )
         return agent, tools
 
     async def _pending_interrupts(
@@ -569,6 +608,50 @@ class AgentProtocolService:
             return False
         return bool(signal(run_id))
 
+    async def _extract_long_term_memory(
+        self,
+        *,
+        thread_id: str,
+        user_id: UUID,
+        user_message: str,
+        assistant_message: str,
+    ) -> None:
+        if self.store is None:
+            return
+        user_text = user_message
+        if not user_text.strip():
+            try:
+                async with AsyncSessionLocal() as db:
+                    result = await db.execute(
+                        select(Message.content)
+                        .where(
+                            Message.conversation_id == UUID(thread_id),
+                            Message.role == "user",
+                        )
+                        .order_by(Message.created_at.desc())
+                        .limit(1)
+                    )
+                    latest = result.scalar_one_or_none()
+                    if isinstance(latest, str):
+                        user_text = latest
+            except Exception as exc:
+                logger.warning(
+                    "agent.memory.user_message_lookup_failed error_type=%s",
+                    type(exc).__name__,
+                )
+        try:
+            await self.memory.extract_and_store(
+                user_id,
+                thread_id=thread_id,
+                user_message=user_text,
+                assistant_message=assistant_message,
+            )
+        except Exception as exc:
+            logger.warning(
+                "agent.memory.extraction_failed error_type=%s",
+                type(exc).__name__,
+            )
+
     async def _execute(
         self,
         *,
@@ -586,7 +669,9 @@ class AgentProtocolService:
 
         try:
             await self._ensure_not_cancelled(run_id)
-            agent, tools = await self._build_agent(user_id)
+            if resume is None and message:
+                privacy_service.inspect_user_input(message)
+            agent, tools = await self._build_agent(user_id, query=message)
             await self._ensure_not_cancelled(run_id)
             if resume is None:
                 async with AsyncSessionLocal() as db:
@@ -624,9 +709,42 @@ class AgentProtocolService:
                             run_id=str(run_id),
                         )
                     elif event["type"] == "token":
-                        content_chunks.append(event["content"])
-                        protocol_event = normalize_token_event(event)
+                        protected_content = privacy_service.redact_assistant_chunk(
+                            event["content"]
+                        )
+                        content_chunks.append(protected_content)
+                        protocol_event = normalize_token_event(
+                            {**event, "content": protected_content}
+                        )
                     elif event["type"] == "done":
+                        continue
+                    elif event["type"] == "usage":
+                        # Persist usage event via outbox for exactly-once delivery.
+                        # Data comes from extract_usage_payload in stream_chat.
+                        usage_payload = dict(event)
+                        invocation_id = usage_payload.get("invocation_id") or str(uuid4())
+                        async with AsyncSessionLocal() as usage_db:
+                            await enqueue_usage_event(
+                                db=usage_db,
+                                dedupe_key=f"usage:{invocation_id}",
+                                event_type=USAGE_EVENT,
+                                aggregate_type="llm_usage",
+                                aggregate_id=user_id,
+                                payload={
+                                    "invocation_id": invocation_id,
+                                    "run_id": str(run_id),
+                                    "user_id": str(user_id),
+                                    "conversation_id": str(thread_id),
+                                    "provider": usage_payload.get("provider") or "openrouter",
+                                    "model": usage_payload.get("model") or "unknown",
+                                    "usage_source": usage_payload.get("usage_source") or "api_response",
+                                    "usage_metadata": usage_payload.get("usage_metadata") or {},
+                                    "recorded_at": usage_payload.get("recorded_at"),
+                                },
+                            )
+                            await usage_db.commit()
+                        await self._ensure_not_cancelled(run_id)
+                        last_cancel_check = time.monotonic()
                         continue
                     else:
                         continue
@@ -670,17 +788,28 @@ class AgentProtocolService:
             full_content = (
                 (partial.partial_response or "") if partial else ""
             ) + new_content
+            full_content = privacy_service.protect_assistant_response(
+                full_content
+            ).text
             async with AsyncSessionLocal() as db:
                 await save_message(
                     db=db,
                     conversation_id=UUID(thread_id),
                     role="assistant",
                     content=full_content,
+                    run_id=run_id,
                 )
                 run = await db.get(Run, run_id)
                 if run is not None:
                     run.partial_response = None
                     await db.commit()
+
+            await self._extract_long_term_memory(
+                thread_id=thread_id,
+                user_id=user_id,
+                user_message=message,
+                assistant_message=full_content,
+            )
 
             await self._emit_event(
                 thread_id,

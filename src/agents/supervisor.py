@@ -1,26 +1,24 @@
 from collections.abc import Sequence
+from typing import Any
 
 from deepagents import create_deep_agent
+from deepagents.backends import StateBackend
 from dotenv import load_dotenv
 from langchain_core.tools import BaseTool
-from langchain_openrouter import ChatOpenRouter
 
+from agents.context_management import build_summarization_middleware
 from agents.guardrails import build_middleware, filter_tools, tool_metadata, tool_policy
+from agents.model_router import (
+    build_chat_model,
+    build_fallback_middleware,
+    select_model_route,
+)
+from modules.privacy.middleware import build_pii_model_guard_middleware
 from langchain_tavily import TavilySearch
 import os
 from modules.integrations.tool_policy import ToolPolicy, allowed_decisions
 
 load_dotenv()
-
-
-# 1. Initialize LLM
-model = ChatOpenRouter(
-    model="google/gemini-3.8-flash",
-    temperature=0,
-    timeout=60_000,  # milliseconds
-    max_retries=2,
-    max_tokens=8_192,
-)
 
 
 SECURITY_RULES = """
@@ -79,10 +77,23 @@ You handle self-contained reasoning and writing subtasks.
 
 
 # 2. Create Deep Agent
+def _with_memory_context(prompt: str, memory_context: str | None) -> str:
+    if not memory_context or not memory_context.strip():
+        return prompt
+    return f"{prompt}\n\n{memory_context.strip()}"
+
+
 def create_agent(
     checkpointer,
     tools: Sequence[BaseTool] | None = None,
+    *,
+    query: str | None = None,
+    memory_context: str | None = None,
+    store: Any = None,
 ):
+    route = select_model_route(query)
+    model = build_chat_model(route.primary)
+    backend = StateBackend()
     safe_tools = filter_tools(tools or [])
     web_tools = []
     if os.getenv("TAVILY_API_KEY"):
@@ -111,29 +122,51 @@ def create_agent(
 
     def agent_middleware(agent_tools: list) -> list:
         tool_names = frozenset(tool.name for tool in agent_tools)
-        return build_middleware(
+        middleware = build_middleware(
             tool_names,
             model_calls=8,
             tool_calls=10,
             approval_tools=approval_config(agent_tools),
         )
+        fallback = build_fallback_middleware(route)
+        if fallback is not None:
+            middleware.append(fallback)
+        summarization = build_summarization_middleware(model, backend)
+        if summarization is not None:
+            middleware.append(summarization)
+        middleware.append(build_pii_model_guard_middleware())
+        return middleware
 
     def subagent(name: str, description: str, prompt: str, tools: list) -> dict:
         # "tools" must be explicit, otherwise DeepAgents hands over all of them.
         return {
             "name": name,
             "description": description,
-            "system_prompt": prompt,
+            "system_prompt": _with_memory_context(prompt, memory_context),
             "tools": tools,
             "middleware": agent_middleware(tools),
         }
 
     read_tools = [tool for tool in safe_tools if tool_policy(tool) == ToolPolicy.READ]
     supervisor_tools = [*safe_tools, *web_tools]
+    supervisor_middleware = build_middleware(
+        frozenset(tool.name for tool in supervisor_tools),
+        model_calls=15,
+        tool_calls=20,
+        delegations=4,
+        approval_tools=approval_config(supervisor_tools),
+    )
+    fallback = build_fallback_middleware(route)
+    if fallback is not None:
+        supervisor_middleware.append(fallback)
+    summarization = build_summarization_middleware(model, backend)
+    if summarization is not None:
+        supervisor_middleware.append(summarization)
+    supervisor_middleware.append(build_pii_model_guard_middleware())
     return create_deep_agent(
         model=model,
         name="agentos-supervisor",
-        system_prompt=SUPERVISOR_PROMPT,
+        system_prompt=_with_memory_context(SUPERVISOR_PROMPT, memory_context),
         tools=supervisor_tools,
         subagents=[
             subagent(
@@ -156,12 +189,8 @@ def create_agent(
                 [],
             ),
         ],
-        middleware=build_middleware(
-            frozenset(tool.name for tool in supervisor_tools),
-            model_calls=15,
-            tool_calls=20,
-            delegations=4,
-            approval_tools=approval_config(supervisor_tools),
-        ),
+        middleware=supervisor_middleware,
         checkpointer=checkpointer,
+        backend=backend,
+        store=store,
     )

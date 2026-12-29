@@ -170,9 +170,13 @@ class OutboxWorker:
                 event.attempts,
                 permanent,
             )
+            from modules.privacy.service import privacy_service
+
             await self._record_failure(
                 event,
-                f"{type(exc).__name__}: {exc}",
+                privacy_service.redact_for_log(
+                    f"{type(exc).__name__}: {exc}"
+                ),
                 permanent=permanent,
             )
         else:

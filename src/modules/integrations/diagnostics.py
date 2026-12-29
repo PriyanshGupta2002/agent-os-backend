@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import logging
 from logging import Logger
 
+from modules.privacy.service import privacy_service
+
 
 @dataclass(frozen=True)
 class IntegrationRequestContext:
@@ -63,6 +65,7 @@ def log_integration_operation(
     }
     if details:
         extra.update(details)
+    extra = privacy_service.sanitize_log_payload(extra)
 
     logger.log(
         level,

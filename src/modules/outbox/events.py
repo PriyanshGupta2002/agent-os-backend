@@ -6,3 +6,4 @@ INTEGRATION_TOOL_CACHE_INVALIDATE_EVENT = (
     "integrations.tool_cache.invalidate"
 )
 INTEGRATION_TOOL_CACHE_REFRESH_EVENT = "integrations.tool_cache.refresh"
+USAGE_EVENT = "usage.event"

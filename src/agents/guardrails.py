@@ -7,7 +7,6 @@ prompt-injected model cannot talk its way past them. Async execution only.
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Sequence
 
 from jsonschema import Draft202012Validator
@@ -23,7 +22,11 @@ from langchain_core.tools import BaseTool
 from langgraph.errors import GraphBubbleUp
 from referencing import Registry
 
+from agents.tool_retry import ToolRetryMiddleware
+from core.config import settings
 from modules.integrations.tool_policy import ToolPolicy, classify_tool
+from modules.privacy.recognizers import SECRET_PATTERN
+from modules.privacy.service import privacy_service
 
 logger = logging.getLogger(__name__)
 
@@ -46,16 +49,6 @@ RESERVED_TOOL_NAMES = frozenset(
         "compact_conversation",
     }
 )
-
-SECRET_PATTERN = re.compile(
-    r"gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|sk-[A-Za-z0-9_-]{20,}"
-    r"|AKIA[0-9A-Z]{16}"
-    r"|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}"
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
-)
-
 
 def tool_metadata(tool: BaseTool) -> dict:
     return tool.metadata if isinstance(tool.metadata, dict) else {}
@@ -95,9 +88,19 @@ def filter_tools(tools: Sequence[BaseTool]) -> list[BaseTool]:
 class ToolGuardrail(AgentMiddleware):
     """Policy, argument checks, timeout and output hygiene for MCP tools."""
 
-    def __init__(self, mcp_tool_names: frozenset[str]):
+    def __init__(
+        self,
+        mcp_tool_names: frozenset[str],
+        *,
+        max_result_chars: int | None = None,
+    ):
         super().__init__()
         self.mcp_tool_names = mcp_tool_names
+        self.max_result_chars = (
+            settings.tool_result_max_chars
+            if max_result_chars is None
+            else max_result_chars
+        )
 
     async def awrap_tool_call(self, request, handler):
         call = request.tool_call
@@ -140,6 +143,24 @@ class ToolGuardrail(AgentMiddleware):
                     f"Invalid arguments: {error.message[:300]}. Fix and retry."
                 )
 
+        if settings.pii_tool_protection_enabled and policy != ToolPolicy.DENIED:
+            metadata = tool_metadata(request.tool) if request.tool else {}
+            provider = metadata.get("provider") if isinstance(metadata, dict) else None
+            privacy_result = privacy_service.protect_tool_arguments(
+                call.get("args") or {},
+                provider=provider,
+                operation=(
+                    "mcp_tool_write"
+                    if policy == ToolPolicy.WRITE
+                    else "mcp_tool_read"
+                ),
+            )
+            if privacy_result.blocked:
+                return block(
+                    "pii_policy",
+                    "arguments contain personal data that cannot be sent to this tool.",
+                )
+
         try:
             async with asyncio.timeout(TOOL_TIMEOUT_SECONDS):
                 result = await handler(request)
@@ -164,9 +185,19 @@ class ToolGuardrail(AgentMiddleware):
             if isinstance(result.content, str)
             else json.dumps(result.content, default=str)
         )
+        if settings.pii_tool_protection_enabled:
+            metadata = tool_metadata(request.tool) if request.tool else {}
+            provider = (
+                metadata.get("provider") if isinstance(metadata, dict) else None
+            )
+            text = privacy_service.protect_tool_result(
+                text,
+                provider=provider,
+                tool_name=name,
+            ).text
         text = SECRET_PATTERN.sub("[REDACTED]", text)
-        if len(text) > MAX_TOOL_RESULT_CHARS:
-            text = text[:MAX_TOOL_RESULT_CHARS] + "\n[truncated]"
+        if len(text) > self.max_result_chars:
+            text = text[: self.max_result_chars] + "\n[truncated]"
         text = text.replace("</untrusted_data", "&lt;/untrusted_data")
 
         return result.model_copy(
@@ -203,4 +234,8 @@ def build_middleware(
         middleware.append(
             ToolCallLimitMiddleware(tool_name="task", run_limit=delegations)
         )
+    # Retry sits inside ToolGuardrail (which is outer in the middleware stack)
+    # so it observes raw tool exceptions before they become final ToolMessages.
+    # ToolGuardrail still owns validation and the overall timeout deadline.
+    middleware.append(ToolRetryMiddleware())
     return middleware
