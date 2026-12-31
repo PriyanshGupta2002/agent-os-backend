@@ -34,6 +34,16 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 pythonpath = ["src"]
+markers = [
+    "deterministic: offline eval using the real graph with scripted external boundaries",
+    "llm: opt-in DeepEval LLM-judge eval (synthetic data only)",
+    "redis_integration: opt-in real Redis integration test using TEST_REDIS_URL",
+    "mcp_integration: opt-in real local MCP protocol integration test",
+]
 
 [dependency-groups]
-dev = ["httpx>=0.28.1", "pytest-asyncio>=1.5.0"]
+dev = [
+    "deepeval==4.3.7",
+    "httpx>=0.28.1",
+    "pytest-asyncio>=1.5.0",
+]

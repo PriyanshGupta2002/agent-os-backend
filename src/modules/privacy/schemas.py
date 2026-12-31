@@ -111,6 +111,7 @@ class PolicyContext:
     authorized: bool = False
     authorized_entities: frozenset[str] = frozenset()
     approved: bool = False
+    trusted_names: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

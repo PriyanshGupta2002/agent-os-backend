@@ -27,6 +27,13 @@ ambiguous network failure around an external tool call can cause the tool to be
 invoked again on retry, so write tools must use their provider's own idempotency
 or reconciliation mechanisms where available.
 
+**SSE ordering:** durable protocol events are still committed to the outbox,
+but are also written through to the event broker immediately so token, tool,
+approval and lifecycle events stay in logical order. Outbox retries use the same
+stable event ID and are deduplicated by the Redis broker. Per-run outbox claims
+block later events until an earlier unsettled event is published, preventing a
+terminal or approval result from overtaking its predecessor during retries.
+
 Run database migrations before starting the API:
 
 ```bash
@@ -206,3 +213,22 @@ function, and optional context keywords. Add the entity's risk level in
 `src/modules/privacy/schemas.py` (`ENTITY_RISK`), and add policy rules in
 `src/modules/privacy/policy.py` if the default policy is not appropriate. Keep
 raw values out of logs and add synthetic tests under `tests/test_pii_*.py`.
+
+## Evaluations (DeepEval)
+
+The backend includes an offline deterministic eval suite and an opt-in
+LLM-judged DeepEval baseline under `evals/`. Deterministic evals run the real
+AgentOS LangGraph graph and protocol service with scripted provider/MCP
+boundaries and synthetic data. LLM judges are kept outside the normal CI gate
+and require explicit environment enablement; no Confident AI key is required and
+DeepEval telemetry is disabled by default. See `evals/README.md` for the
+scenario matrix, commands, metrics and known gaps, and
+`evals/reports/baseline.md` for the recorded baseline.
+
+Opt-in integration tests for real Redis and a local streamable-HTTP MCP server
+live under `tests/integration/` and are skipped unless explicitly enabled. See
+`tests/integration/README.md` for isolated commands and coverage.
+
+Operational monitoring, dead-letter/replay-gap runbooks, staging environment
+requirements and migration/connectivity checks are documented in
+`OPERATIONS.md`.

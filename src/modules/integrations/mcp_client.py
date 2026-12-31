@@ -10,6 +10,8 @@ from uuid import UUID
 import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.shared.exceptions import MCPError
+from modules.integrations.errors import RetryableToolError
 from modules.integrations.url_validator import validate_mcp_server_url
 
 from mcp.client.auth import OAuthClientProvider
@@ -309,23 +311,79 @@ async def discover_tools(
         return result.tools
 
 
+def _transient_mcp_category(exc: BaseException) -> str | None:
+    """Classify transport-level MCP failures without relying on provider names."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (httpx2.TimeoutException, TimeoutError)):
+            return "timeout"
+        if isinstance(current, (httpx2.NetworkError, ConnectionError)):
+            return "network_error"
+        if isinstance(current, MCPError):
+            message = str(current).casefold()
+            if any(
+                marker in message
+                for marker in (
+                    "stream ended",
+                    "connection",
+                    "disconnected",
+                    "closed",
+                    "broken pipe",
+                )
+            ):
+                return "transport_error"
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+    return None
+
+
+def _raise_transient_mcp_error(exc: Exception) -> None:
+    category = _transient_mcp_category(exc)
+    if category is None:
+        return
+    logger.warning(
+        "MCP transport failure category=%s error_type=%s",
+        category,
+        type(exc).__name__,
+    )
+    raise RetryableToolError(
+        "MCP connection interrupted or timed out. Please retry.",
+        category=category,
+    ) from None
+
+
 async def execute_tool(
     server_url: str,
     tool_name: str,
     arguments: dict,
     access_token: str | None = None,
 ):
-    async with create_mcp_session(
-        server_url,
-        access_token,
-    ) as session:
+    try:
+        async with create_mcp_session(
+            server_url,
+            access_token,
+        ) as session:
 
-        result = await session.call_tool(
-            name=tool_name,
-            arguments=arguments,
-        )
+            result = await session.call_tool(
+                name=tool_name,
+                arguments=arguments,
+            )
 
-        return result
+            return result
+    except RetryableToolError:
+        raise
+    except Exception as exc:
+        _raise_transient_mcp_error(exc)
+        raise
 
 
 GITHUB_MCP_SERVER_URL = "https://api.githubcopilot.com/mcp/"
@@ -506,13 +564,19 @@ async def execute_github_tool(
         tool_execution=True,
         outcome="started",
     )
-    async with create_github_mcp_session(
-        user_id=user_id,
-        integration_id=integration_id,
-        allow_interactive_auth=False,
-        redis=redis,
-    ) as session:
-        return await session.call_tool(
-            name=tool_name,
-            arguments=arguments,
-        )
+    try:
+        async with create_github_mcp_session(
+            user_id=user_id,
+            integration_id=integration_id,
+            allow_interactive_auth=False,
+            redis=redis,
+        ) as session:
+            return await session.call_tool(
+                name=tool_name,
+                arguments=arguments,
+            )
+    except RetryableToolError:
+        raise
+    except Exception as exc:
+        _raise_transient_mcp_error(exc)
+        raise

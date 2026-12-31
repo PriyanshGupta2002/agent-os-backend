@@ -38,6 +38,8 @@ async def calculate_cost(
     cached_input_tokens: int | None,
     reasoning_tokens: int | None,
     db: AsyncSession,
+    *,
+    reasoning_included_in_output: bool = True,
 ) -> tuple[Optional[str], Optional[float], Optional[float]]:
     """Calculate cost from usage data using the active pricing version."""
     pricing_version = await get_pricing_version(provider, model, db)
@@ -52,6 +54,7 @@ async def calculate_cost(
         cached_input_tokens=cached_input_tokens,
         reasoning_tokens=reasoning_tokens,
         usd_inr=usd_inr or Decimal("0"),
+        reasoning_included_in_output=reasoning_included_in_output,
     )
     return (
         str(pricing_version.id),

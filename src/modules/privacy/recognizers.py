@@ -160,7 +160,8 @@ _PERSON_LABEL_PATTERN = re.compile(
     r"(?i)\b(?:full\s+name|name|नाम)\s*[:=-]\s*([A-Z][A-Za-z\u0900-\u097F .'-]{1,60})"
 )
 _PERSON_MY_NAME_PATTERN = re.compile(
-    r"(?i)\b(?:my\s+name\s+is|mera\s+naam\s+(?:hai\s+)?|मेरा\s+नाम(?:\s+है)?)\s*"
+    r"(?i:\b(?:my\s+name\s+is|mera\s+naam(?:\s+hai)?"
+    r"|मेरा\s+नाम(?:\s+है)?))\s*"
     r"([A-Z][A-Za-z\u0900-\u097F]+(?:\s+[A-Z][A-Za-z\u0900-\u097F]+)?)"
 )
 _HOME_ADDRESS_PATTERN = re.compile(
@@ -572,7 +573,11 @@ def _recognizer_entries() -> tuple[Recognizer, ...]:
 RECOGNIZERS: tuple[Recognizer, ...] = _recognizer_entries()
 
 
-def recognize_candidates(text: str) -> list[tuple[str, int, int, float]]:
+def recognize_candidates(
+    text: str,
+    *,
+    strict: bool = False,
+) -> list[tuple[str, int, int, float]]:
     """Run all local recognizers and return (entity, start, end, confidence)."""
     candidates: list[tuple[str, int, int, float]] = []
     if not isinstance(text, str) or not text:
@@ -610,6 +615,9 @@ def recognize_candidates(text: str) -> list[tuple[str, int, int, float]]:
                     (recognizer.entity_type, start, end, float(confidence))
                 )
         except Exception:
-            # A malformed string must not crash the whole pipeline.
+            # A malformed string must not crash the whole pipeline unless a
+            # streaming caller requests fail-closed strict inspection.
+            if strict:
+                raise
             continue
     return candidates

@@ -158,6 +158,6 @@ async def test_stream_chat_suppresses_subagent_reasoning_but_keeps_tools():
         and event.get("tool_name") == "search_custom_index"
         for event in result
     )
-    assert [event["content"] for event in result if event["type"] == "token"] == [
-        "final answer"
-    ]
+    assert "".join(
+        event["content"] for event in result if event["type"] == "token"
+    ) == "final answer"

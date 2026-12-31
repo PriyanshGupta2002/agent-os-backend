@@ -11,6 +11,7 @@ from langchain.agents.middleware.types import (
 )
 from langchain_core.messages import AIMessage, BaseMessage
 
+from modules.privacy.conversation import extract_trusted_names_from_messages
 from modules.privacy.schemas import PolicyAction, PolicyContext
 from modules.privacy.service import PrivacyService, privacy_service
 
@@ -34,13 +35,18 @@ class PIIModelGuardMiddleware(AgentMiddleware):
         self.authorized_purpose = authorized_purpose
         self.authorized_entities = frozenset(authorized_entities)
 
-    def _context(self) -> PolicyContext:
+    def _context(
+        self,
+        *,
+        trusted_names: frozenset[str] = frozenset(),
+    ) -> PolicyContext:
         return PolicyContext(
             source="llm_request",
             destination="external_llm",
             operation="model_call",
             authorized=bool(self.authorized_purpose),
             authorized_entities=self.authorized_entities,
+            trusted_names=frozenset(trusted_names),
         )
 
     def _redact_message(
@@ -103,7 +109,8 @@ class PIIModelGuardMiddleware(AgentMiddleware):
     ) -> tuple[ModelRequest, dict[str, str]]:
         if not self.service:
             return request, {}
-        context = self._context()
+        trusted_names = extract_trusted_names_from_messages(request.messages)
+        context = self._context(trusted_names=trusted_names)
         mapping: dict[str, str] = {}
         detections: list = []
         decisions: list = []
@@ -146,7 +153,12 @@ class PIIModelGuardMiddleware(AgentMiddleware):
             system_message=new_system,
         ), mapping
 
-    def _restore_message(self, message: Any, mapping: dict[str, str]) -> Any:
+    def _restore_message(
+        self,
+        message: Any,
+        mapping: dict[str, str],
+        trusted_names: frozenset[str] = frozenset(),
+    ) -> Any:
         if not isinstance(message, BaseMessage):
             return message
         updates: dict[str, Any] = {}
@@ -160,13 +172,14 @@ class PIIModelGuardMiddleware(AgentMiddleware):
             destination="assistant_response",
             authorized=bool(self.authorized_purpose),
             authorized_entities=self.authorized_entities,
+            trusted_names=frozenset(trusted_names),
         )
         protected = self.service.protect_value(
             restored_content,
             context=response_context,
             placeholders=False,
             log=False,
-            fail_closed=False,
+            fail_closed=True,
         )
         if protected.value != message.content:
             updates["content"] = protected.value
@@ -201,10 +214,17 @@ class PIIModelGuardMiddleware(AgentMiddleware):
                 else str(message.content)
             )
 
-    def _restore_response(self, response: Any, mapping: dict[str, str]) -> Any:
+    def _restore_response(
+        self,
+        response: Any,
+        mapping: dict[str, str],
+        trusted_names: frozenset[str] = frozenset(),
+    ) -> Any:
         if isinstance(response, ExtendedModelResponse):
             restored_inner = self._restore_response(
-                response.model_response, mapping
+                response.model_response,
+                mapping,
+                trusted_names,
             )
             return ExtendedModelResponse(
                 model_response=restored_inner,
@@ -214,15 +234,15 @@ class PIIModelGuardMiddleware(AgentMiddleware):
             return replace(
                 response,
                 result=[
-                    self._restore_message(message, mapping)
+                    self._restore_message(message, mapping, trusted_names)
                     for message in response.result
                 ],
             )
         if isinstance(response, AIMessage):
-            return self._restore_message(response, mapping)
+            return self._restore_message(response, mapping, trusted_names)
         if isinstance(response, list):
             return [
-                self._restore_message(message, mapping)
+                self._restore_message(message, mapping, trusted_names)
                 for message in response
             ]
         return response
@@ -230,16 +250,18 @@ class PIIModelGuardMiddleware(AgentMiddleware):
     def wrap_model_call(self, request, handler):
         if not self.service:
             return handler(request)
+        trusted_names = extract_trusted_names_from_messages(request.messages)
         redacted_request, mapping = self._redact_request(request)
         response = handler(redacted_request)
-        return self._restore_response(response, mapping)
+        return self._restore_response(response, mapping, trusted_names)
 
     async def awrap_model_call(self, request, handler):
         if not self.service:
             return await handler(request)
+        trusted_names = extract_trusted_names_from_messages(request.messages)
         redacted_request, mapping = self._redact_request(request)
         response = await handler(redacted_request)
-        return self._restore_response(response, mapping)
+        return self._restore_response(response, mapping, trusted_names)
 
 
 def build_pii_model_guard_middleware(

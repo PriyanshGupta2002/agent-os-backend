@@ -30,8 +30,9 @@ def _detect_cached(
     text: str,
     min_confidence: float,
     default_action: str,
+    strict: bool = False,
 ) -> tuple[Detection, ...]:
-    candidates = recognize_candidates(text)
+    candidates = recognize_candidates(text, strict=strict)
     best: dict[tuple[str, int, int], Detection] = {}
     for entity_type, start, end, confidence in candidates:
         if confidence < min_confidence:
@@ -73,6 +74,7 @@ class PIIDetector:
         text: str | None,
         *,
         min_confidence: float | None = None,
+        raise_on_error: bool = False,
     ) -> list[Detection]:
         if not isinstance(text, str) or not text:
             return []
@@ -92,11 +94,21 @@ class PIIDetector:
                         text,
                         threshold,
                         default_action,
+                        raise_on_error,
                     )
                 )
-            return list(_detect_cached(text, threshold, default_action))
+            return list(
+                _detect_cached(
+                    text,
+                    threshold,
+                    default_action,
+                    raise_on_error,
+                )
+            )
         except Exception:
             logger.warning("pii.detector_failed error_type=detection")
+            if raise_on_error:
+                raise
             return []
 
     def contains_secret(self, text: str | None) -> bool:
