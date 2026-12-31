@@ -143,6 +143,7 @@ class OutboxWorker:
                 event_types=event_types,
                 exclude_event_types=exclude_event_types,
                 max_attempts=settings.outbox_max_attempts,
+                ordered_aggregate_types=("run",),
             )
             await db.commit()
 

@@ -51,10 +51,14 @@ def _as_int_or_none(value: Any) -> int | None:
         return None
 
 
-def _usage_fields(metadata: dict[str, Any]) -> dict[str, int | None]:
+def _usage_fields(metadata: dict[str, Any]) -> dict[str, Any]:
     """Extract token counts from an AIMessage usage_metadata block.
 
-    Missing fields stay None (unavailable), never coerced to 0.
+    Missing fields stay None (unavailable), never coerced to 0. LangChain's
+    normalized contract defines ``output_token_details`` as a breakdown of
+    ``output_tokens`` (so reasoning is already included in output). Raw
+    provider payloads that only expose top-level ``reasoning_tokens`` are
+    treated as separately reported additional output tokens.
     """
     input_details = metadata.get("input_token_details") or {}
     output_details = metadata.get("output_token_details") or {}
@@ -62,11 +66,24 @@ def _usage_fields(metadata: dict[str, Any]) -> dict[str, int | None]:
         input_details = {}
     if not isinstance(output_details, dict):
         output_details = {}
+    output_tokens = _as_int_or_none(metadata.get("output_tokens"))
+    detail_reasoning = _as_int_or_none(output_details.get("reasoning"))
+    top_level_reasoning = _as_int_or_none(metadata.get("reasoning_tokens"))
+    if detail_reasoning is not None:
+        reasoning_tokens = detail_reasoning
+        reasoning_included_in_output = output_tokens is not None
+    elif top_level_reasoning is not None:
+        reasoning_tokens = top_level_reasoning
+        reasoning_included_in_output = False
+    else:
+        reasoning_tokens = None
+        reasoning_included_in_output = False
     return {
         "input_tokens": _as_int_or_none(metadata.get("input_tokens")),
-        "output_tokens": _as_int_or_none(metadata.get("output_tokens")),
+        "output_tokens": output_tokens,
         "cached_input_tokens": _as_int_or_none(input_details.get("cache_read")),
-        "reasoning_tokens": _as_int_or_none(output_details.get("reasoning")),
+        "reasoning_tokens": reasoning_tokens,
+        "reasoning_included_in_output": reasoning_included_in_output,
     }
 
 
@@ -99,11 +116,15 @@ def _compute_cost(
     cached_input_tokens: int | None,
     reasoning_tokens: int | None,
     usd_inr: Decimal,
+    reasoning_included_in_output: bool = True,
 ) -> tuple[Decimal, Decimal]:
     """Compute USD and INR cost from token counts using Decimal arithmetic.
 
     Cached input tokens are priced with the cached rate and excluded from the
-    regular input rate to avoid double counting.
+    regular input rate to avoid double counting. By default reasoning tokens
+    are a subset of output tokens (the LangChain normalized contract); pass
+    ``reasoning_included_in_output=False`` only when a provider reports
+    reasoning separately from output/completion tokens.
     """
     input_rate = Decimal(pricing.input_rate)
     output_rate = Decimal(pricing.output_rate)
@@ -123,11 +144,25 @@ def _compute_cost(
     if uncached_input < 0:
         uncached_input = 0
 
+    output = max(output_tokens or 0, 0)
+    reasoning = max(reasoning_tokens or 0, 0)
+    if reasoning_included_in_output:
+        billed_reasoning = min(reasoning, output)
+        regular_output = output - billed_reasoning
+        output_cost = (
+            Decimal(regular_output) * output_rate
+            + Decimal(billed_reasoning) * reasoning_rate
+        )
+    else:
+        output_cost = (
+            Decimal(output) * output_rate
+            + Decimal(reasoning) * reasoning_rate
+        )
+
     usd = (
         Decimal(uncached_input) * input_rate
         + Decimal(cached) * cached_rate
-        + Decimal(output_tokens or 0) * output_rate
-        + Decimal(reasoning_tokens or 0) * reasoning_rate
+        + output_cost
     ) / TOKENS_PER_UNIT
     inr = usd * usd_inr
     return usd, inr
@@ -174,9 +209,14 @@ async def persist_usage_event(payload: dict[str, Any]) -> None:
         pricing_version_id = None
         estimated_usd = None
         estimated_inr = None
-        has_usage = (
-            fields["input_tokens"] is not None
-            or fields["output_tokens"] is not None
+        has_usage = any(
+            fields[name] is not None
+            for name in (
+                "input_tokens",
+                "output_tokens",
+                "cached_input_tokens",
+                "reasoning_tokens",
+            )
         )
         if pricing is not None and has_usage:
             usd_inr = await _latest_exchange_rate(db, recorded_dt)
@@ -188,6 +228,9 @@ async def persist_usage_event(payload: dict[str, Any]) -> None:
                     cached_input_tokens=fields["cached_input_tokens"],
                     reasoning_tokens=fields["reasoning_tokens"],
                     usd_inr=usd_inr,
+                    reasoning_included_in_output=fields[
+                        "reasoning_included_in_output"
+                    ],
                 )
                 pricing_version_id = pricing.id
             else:
@@ -199,6 +242,9 @@ async def persist_usage_event(payload: dict[str, Any]) -> None:
                     cached_input_tokens=fields["cached_input_tokens"],
                     reasoning_tokens=fields["reasoning_tokens"],
                     usd_inr=Decimal("0"),
+                    reasoning_included_in_output=fields[
+                        "reasoning_included_in_output"
+                    ],
                 )
                 estimated_usd = usd
                 pricing_version_id = pricing.id

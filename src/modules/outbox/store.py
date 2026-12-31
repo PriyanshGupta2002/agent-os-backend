@@ -4,9 +4,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from modules.outbox.models import OutboxEvent
 
@@ -62,6 +63,7 @@ async def claim_outbox_events(
     event_types: Sequence[str] | None = None,
     exclude_event_types: Sequence[str] | None = None,
     max_attempts: int | None = None,
+    ordered_aggregate_types: Sequence[str] | None = None,
 ) -> list[OutboxEventSnapshot]:
     current = now or datetime.now(timezone.utc)
     conditions = [
@@ -79,6 +81,17 @@ async def claim_outbox_events(
         )
     if max_attempts is not None:
         conditions.append(OutboxEvent.attempts < max_attempts)
+    if ordered_aggregate_types:
+        earlier = aliased(OutboxEvent)
+        conditions.append(
+            ~exists().where(
+                earlier.aggregate_type == OutboxEvent.aggregate_type,
+                earlier.aggregate_id == OutboxEvent.aggregate_id,
+                earlier.sequence < OutboxEvent.sequence,
+                earlier.published_at.is_(None),
+                earlier.dead_lettered_at.is_(None),
+            )
+        )
 
     result = await db.execute(
         select(OutboxEvent)

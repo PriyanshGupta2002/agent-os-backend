@@ -229,10 +229,10 @@ async def test_execute_publishes_protocol_events(
     assert events[3].params.data["run_id"] == str(run_id)
     assert events[4].params.data["delta"]["text"] == "Hello "
     assert events[5].params.data["delta"]["text"] == "AgentOS"
-    assert events[6].method == "activity"
-    assert events[6].params.data["type"] == "activity_end"
-    assert events[7].params.data["event"] == "content-block-finish"
-    assert events[8].params.data["event"] == "message-finish"
+    assert events[6].params.data["event"] == "content-block-finish"
+    assert events[7].params.data["event"] == "message-finish"
+    assert events[8].method == "activity"
+    assert events[8].params.data["type"] == "activity_end"
     assert events[9].method == "lifecycle"
     assert events[9].params.data["event"] == "completed"
 

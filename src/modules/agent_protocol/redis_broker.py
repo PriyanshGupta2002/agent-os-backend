@@ -10,10 +10,17 @@ from collections.abc import AsyncIterator
 
 PUBLISH_EVENT_SCRIPT = """
 local dedupe_ttl = tonumber(ARGV[2])
+local has_custom_dedupe = ARGV[5] == '1'
 if dedupe_ttl and dedupe_ttl > 0 then
-    local existing = redis.call('GET', KEYS[3])
-    if existing then
-        return existing
+    if has_custom_dedupe then
+        local existing_custom = redis.call('GET', KEYS[3])
+        if existing_custom then
+            return existing_custom
+        end
+    end
+    local existing_event = redis.call('GET', KEYS[4])
+    if existing_event then
+        return existing_event
     end
 end
 
@@ -51,7 +58,10 @@ else
 end
 
 if dedupe_ttl and dedupe_ttl > 0 then
-    redis.call('SET', KEYS[3], serialized_event, 'EX', dedupe_ttl)
+    if has_custom_dedupe then
+        redis.call('SET', KEYS[3], serialized_event, 'EX', dedupe_ttl)
+    end
+    redis.call('SET', KEYS[4], serialized_event, 'EX', dedupe_ttl)
 end
 
 if ttl and ttl > 0 then
@@ -104,9 +114,11 @@ class RedisEventBroker:
 
         stream_key, sequence_key = self._get_keys(thread_id, run_id)
 
+        requested_event_id = event_id or event.event_id
+        stable_event_id = requested_event_id or str(uuid4())
         event = event.model_copy(
             update={
-                "event_id": event_id or event.event_id or str(uuid4()),
+                "event_id": stable_event_id,
                 "seq": 0,
             }
         )
@@ -116,23 +128,35 @@ class RedisEventBroker:
             exclude_none=True,
         )
         ttl = 0
-        if dedupe_key is not None:
+        if dedupe_key is not None or requested_event_id is not None:
             ttl = (
                 dedupe_ttl_seconds
                 if dedupe_ttl_seconds is not None
                 else settings.outbox_dedupe_ttl_seconds
             )
-            redis_dedupe_key = self._get_dedupe_key(thread_id, dedupe_key)
-        else:
-            redis_dedupe_key = stream_key
+        custom_dedupe_key = (
+            self._get_dedupe_key(thread_id, dedupe_key)
+            if dedupe_key is not None
+            else stream_key
+        )
+        event_dedupe_key = self._get_dedupe_key(
+            thread_id,
+            f"event-id:{stable_event_id}",
+        )
 
         result = await self.publish_script(
-            keys=[stream_key, sequence_key, redis_dedupe_key],
+            keys=[
+                stream_key,
+                sequence_key,
+                custom_dedupe_key,
+                event_dedupe_key,
+            ],
             args=[
                 payload,
                 str(max(0, ttl)),
                 str(max(0, settings.redis_stream_maxlen)),
                 str(max(0, settings.redis_stream_ttl_seconds)),
+                "1" if dedupe_key is not None else "0",
             ],
         )
 

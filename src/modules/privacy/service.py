@@ -24,6 +24,11 @@ from modules.privacy.schemas import (
 
 logger = logging.getLogger(__name__)
 
+_TRUSTED_NAME_SOURCES = frozenset({"llm_request", "assistant_response", "conversation"})
+_TRUSTED_NAME_DESTINATIONS = frozenset(
+    {"external_llm", "llm", "assistant_response", "response", "conversation"}
+)
+
 _in_log_filter: ContextVar[bool] = ContextVar("_in_privacy_log_filter", default=False)
 _STANDARD_LOG_ATTRS = frozenset(
     {
@@ -116,6 +121,39 @@ class PrivacyService:
     ) -> None:
         self._record(detections, decisions, source=source)
 
+    def _decision_for_detection(
+        self,
+        detection: Detection,
+        text: str,
+        context: PolicyContext,
+    ) -> PolicyDecision:
+        if (
+            detection.entity_type == "PERSON"
+            and context.trusted_names
+            and context.source.casefold() in _TRUSTED_NAME_SOURCES
+            and context.destination.casefold() in _TRUSTED_NAME_DESTINATIONS
+        ):
+            value = text[detection.start:detection.end]
+            trusted = {name.casefold() for name in context.trusted_names}
+            if value.casefold() in trusted:
+                return PolicyDecision(
+                    detection=detection,
+                    action=PolicyAction.ALLOW,
+                    reason="conversation_self_identification",
+                )
+        return self.policy.evaluate(detection, context)
+
+    def _evaluate_detections(
+        self,
+        detections: list[Detection],
+        text: str,
+        context: PolicyContext,
+    ) -> list[PolicyDecision]:
+        return [
+            self._decision_for_detection(detection, text, context)
+            for detection in detections
+        ]
+
     def protect_text(
         self,
         text: str,
@@ -135,7 +173,7 @@ class PrivacyService:
             detections = self.detector.detect(text)
             if not detections:
                 return PrivacyResult(text=text)
-            decisions = self.policy.evaluate_all(detections, context)
+            decisions = self._evaluate_detections(detections, text, context)
             result = redact_text(
                 text,
                 detections,
@@ -428,6 +466,7 @@ class PrivacyService:
         *,
         authorized: bool = False,
         authorized_entities: frozenset[str] = frozenset(),
+        trusted_names: frozenset[str] = frozenset(),
     ) -> PrivacyResult:
         if not settings.pii_response_redaction_enabled:
             return PrivacyResult(text=text)
@@ -436,30 +475,123 @@ class PrivacyService:
             destination="assistant_response",
             authorized=authorized,
             authorized_entities=authorized_entities,
+            trusted_names=frozenset(trusted_names),
         )
         return self.protect_text(
             text,
             context=context,
             placeholders=False,
             log=True,
-            fail_closed=False,
+            fail_closed=True,
         )
 
-    def redact_assistant_chunk(self, text: str) -> str:
+    def protect_stream_segment(
+        self,
+        text: str,
+        *,
+        context_prefix: str = "",
+        trusted_names: frozenset[str] = frozenset(),
+        log: bool = False,
+    ) -> PrivacyResult:
+        """Redact a verified-safe-prefix slice with bounded lookbehind context.
+
+        Streaming callers only pass text after boundary holdback, so a partial
+        identifier is never passed here. The prefix is used solely to preserve
+        context-aware recognizers (for example phone or account labels that
+        appeared in the previous released text).
+        """
         if not text or not settings.pii_response_redaction_enabled:
-            return text
+            return PrivacyResult(text=text)
+        if not settings.pii_guardrails_enabled:
+            return PrivacyResult(text=text)
         context = PolicyContext(
             source="assistant_response",
             destination="assistant_response",
+            trusted_names=frozenset(trusted_names),
         )
-        result = self.protect_text(
+        try:
+            combined = f"{context_prefix}{text}"
+            detections = self.detector.detect(combined, raise_on_error=True)
+            if not detections:
+                return PrivacyResult(text=text)
+            offset = len(context_prefix)
+            local_detections: list[Detection] = []
+            for detection in detections:
+                if detection.end <= offset or detection.start >= len(combined):
+                    continue
+                start = max(detection.start, offset) - offset
+                end = min(detection.end, len(combined)) - offset
+                if end <= start:
+                    continue
+                local_detections.append(
+                    Detection(
+                        entity_type=detection.entity_type,
+                        start=start,
+                        end=end,
+                        confidence=detection.confidence,
+                        risk_level=detection.risk_level,
+                        recommended_action=detection.recommended_action,
+                    )
+                )
+            if not local_detections:
+                return PrivacyResult(text=text)
+            decisions = self._evaluate_detections(
+                local_detections,
+                text,
+                context,
+            )
+            result = redact_text(
+                text,
+                local_detections,
+                decisions=decisions,
+                placeholders=False,
+            )
+            if log:
+                self._record(
+                    local_detections,
+                    decisions,
+                    source="assistant_response",
+                )
+            blocked = any(
+                decision.action
+                in {PolicyAction.BLOCK, PolicyAction.REQUIRE_APPROVAL}
+                for decision in decisions
+            )
+            return PrivacyResult(
+                text=result.text,
+                detections=tuple(local_detections),
+                decisions=tuple(decisions),
+                blocked=blocked,
+                redacted=result.text != text,
+                replacements=result.replacements,
+            )
+        except Exception:
+            logger.warning(
+                "pii.protection_failed source=assistant_response error_type=privacy",
+            )
+            return PrivacyResult(
+                text="[REDACTED_PRIVACY_SCAN_UNAVAILABLE]",
+                blocked=True,
+                redacted=True,
+            )
+
+    def redact_assistant_chunk(
+        self,
+        text: str,
+        *,
+        trusted_names: frozenset[str] = frozenset(),
+    ) -> str:
+        """Single-chunk helper for non-boundary-aware callers.
+
+        Streaming paths must use ``StreamingPIIRedactor`` so identifiers split
+        across chunks are held until verified.
+        """
+        if not text or not settings.pii_response_redaction_enabled:
+            return text
+        return self.protect_stream_segment(
             text,
-            context=context,
-            placeholders=False,
-            log=False,
-            fail_closed=False,
-        )
-        return result.text
+            trusted_names=trusted_names,
+        ).text
 
     def screen_memory_write(
         self,

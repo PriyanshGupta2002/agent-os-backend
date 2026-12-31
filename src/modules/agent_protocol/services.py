@@ -53,6 +53,7 @@ from modules.outbox.protocol import (
 )
 from modules.outbox.store import enqueue_outbox_event
 from modules.memory.service import UserMemoryService
+from modules.privacy.conversation import get_conversation_trusted_names
 from modules.privacy.schemas import PolicyContext
 from modules.privacy.service import privacy_service
 from modules.runs.models import Run, ToolApproval
@@ -242,18 +243,39 @@ class AgentProtocolService:
         approval: ToolApproval,
         *,
         event_type: str,
-    ) -> None:
+    ) -> ProtocolEvent:
         event = self._build_approval_protocol_event(
             approval,
             event_type=event_type,
         )
+        event_id = event.event_id or str(uuid4())
+        stable_event = event.model_copy(update={"event_id": event_id})
         await enqueue_protocol_event(
             db,
             thread_id=str(approval.conversation_id),
             run_id=str(approval.run_id),
-            event=event,
+            event=stable_event,
+            event_id=event_id,
             dedupe_key=f"approval:{approval.id}:{event_type}",
         )
+        return stable_event
+
+    async def _publish_live_event(
+        self,
+        thread_id: str,
+        event: ProtocolEvent,
+        run_id: str,
+    ) -> bool:
+        try:
+            await self.event_broker.publish(thread_id, event, run_id)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "agent.event.live_publish_failed run_id=%s error_type=%s",
+                run_id,
+                type(exc).__name__,
+            )
+            return False
 
     async def _emit_event(
         self,
@@ -266,15 +288,23 @@ class AgentProtocolService:
         if not self.outbox_enabled or not is_durable_protocol_event(event):
             await self.event_broker.publish(thread_id, event, run_id)
             return
+        event_id = event.event_id or str(uuid4())
+        stable_event = event.model_copy(update={"event_id": event_id})
+        resolved_dedupe_key = dedupe_key or f"protocol:{run_id}:{event_id}"
         async with AsyncSessionLocal() as db:
             await enqueue_protocol_event(
                 db,
                 thread_id=thread_id,
                 run_id=run_id,
-                event=event,
-                dedupe_key=dedupe_key,
+                event=stable_event,
+                event_id=event_id,
+                dedupe_key=resolved_dedupe_key,
             )
             await db.commit()
+        # Write through immediately so control events stay in the same logical
+        # order as directly published token/tool events. The outbox retry with
+        # the same event_id is deduplicated by the broker.
+        await self._publish_live_event(thread_id, stable_event, run_id)
 
     async def start_run(
         self,
@@ -445,6 +475,7 @@ class AgentProtocolService:
     ) -> list[ToolApproval]:
         now = datetime.now(timezone.utc)
         created: list[ToolApproval] = []
+        created_events: list[ProtocolEvent] = []
         active: list[ToolApproval] = []
         async with AsyncSessionLocal() as db:
             for interrupt, value, tool in pending_interrupts:
@@ -520,14 +551,23 @@ class AgentProtocolService:
                 )
             if self.outbox_enabled:
                 for approval in created:
-                    await self._enqueue_approval_event(
-                        db,
-                        approval,
-                        event_type="approval_required",
+                    created_events.append(
+                        await self._enqueue_approval_event(
+                            db,
+                            approval,
+                            event_type="approval_required",
+                        )
                     )
             await db.commit()
 
-        if not self.outbox_enabled:
+        if self.outbox_enabled:
+            for event in created_events:
+                await self._publish_live_event(
+                    thread_id,
+                    event,
+                    str(run_id),
+                )
+        else:
             for approval in created:
                 await self._publish_approval_event(
                     thread_id,
@@ -692,6 +732,11 @@ class AgentProtocolService:
                     str(run_id),
                 )
 
+            trusted_names = await get_conversation_trusted_names(
+                agent,
+                thread_id,
+                message,
+            )
             content_chunks: list[str] = []
             last_cancel_check = time.monotonic()
             async with asyncio.timeout(RUN_TIMEOUT_SECONDS):
@@ -710,7 +755,8 @@ class AgentProtocolService:
                         )
                     elif event["type"] == "token":
                         protected_content = privacy_service.redact_assistant_chunk(
-                            event["content"]
+                            event["content"],
+                            trusted_names=trusted_names,
                         )
                         content_chunks.append(protected_content)
                         protocol_event = normalize_token_event(
@@ -789,7 +835,8 @@ class AgentProtocolService:
                 (partial.partial_response or "") if partial else ""
             ) + new_content
             full_content = privacy_service.protect_assistant_response(
-                full_content
+                full_content,
+                trusted_names=trusted_names,
             ).text
             async with AsyncSessionLocal() as db:
                 await save_message(
@@ -813,17 +860,17 @@ class AgentProtocolService:
 
             await self._emit_event(
                 thread_id,
-                normalize_activity_end_event("completed", str(run_id)),
-                str(run_id),
-            )
-            await self._emit_event(
-                thread_id,
                 normalize_content_block_finish(full_content),
                 str(run_id),
             )
             await self._emit_event(
                 thread_id,
                 normalize_message_finish(),
+                str(run_id),
+            )
+            await self._emit_event(
+                thread_id,
+                normalize_activity_end_event("completed", str(run_id)),
                 str(run_id),
             )
             await self._emit_event(
